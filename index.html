@@ -63,6 +63,9 @@ input,textarea{font:inherit;color:inherit}
 #prompter.strip{--guideTop:calc(var(--stripTop) + 10px)}
 #cam{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;transform:scaleX(-1);display:none}
 #prompter.rear #cam{transform:none}
+#prompter.fit-contain #cam{object-fit:contain}
+.cam-info{color:var(--muted);font-size:14px;text-align:right}
+.cam-info.low{color:var(--accent)}
 #prompter.cam-on #cam{display:block}
 #dim{position:absolute;inset:0;background:#000;opacity:0;pointer-events:none}
 #prompter.cam-on:not(.strip) #dim{opacity:var(--dim,.55)}
@@ -144,7 +147,7 @@ input,textarea{font:inherit;color:inherit}
 .head-btns{display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end}
 .row{display:flex;align-items:center;justify-content:space-between;padding:11px 0;border-bottom:1px solid var(--line);gap:12px}
 .row:last-child{border-bottom:0}
-.row label{flex:none}
+.row label{flex:0 1 auto;min-width:0}
 .row small{display:block;color:var(--muted);font-size:12px}
 .row input[type=range]{flex:1;max-width:55%;accent-color:var(--accent)}
 .row .val{width:40px;text-align:right;color:var(--muted);font-size:14px}
@@ -298,6 +301,15 @@ input,textarea{font:inherit;color:inherit}
   <h4>Recording</h4>
   <div class="row"><label>Camera</label>
     <div class="seg" id="sFacing"><button data-v="user">Front</button><button data-v="environment">Back</button></div></div>
+  <div class="row"><label>Resolution<small id="sizeHint"></small></label>
+    <div class="seg" id="sRes"><button data-v="720">720p</button><button data-v="1080">1080p</button><button data-v="2160">4K</button></div></div>
+  <div class="row"><label>Frame rate</label>
+    <div class="seg" id="sFps"><button data-v="30">30 fps</button><button data-v="60">60 fps</button></div></div>
+  <div class="row"><label>Sound<small>Natural = like the Camera app</small></label>
+    <div class="seg" id="sAudio"><button data-v="natural">Natural</button><button data-v="voice">Noise cut</button></div></div>
+  <div class="row"><label>Preview<small>Full frame shows exactly what's recorded</small></label>
+    <div class="seg" id="sFit"><button data-v="contain">Full</button><button data-v="cover">Fill</button></div></div>
+  <div class="row"><label>Camera is giving</label><span class="cam-info" id="camInfo">Camera off</span></div>
   <div class="row"><label>Framing grid</label><button class="toggle" id="tGrid"></button></div>
   <div class="row"><label>Start from top when recording</label><button class="toggle" id="tRecTop"></button></div>
   <div class="row"><label>Stop recording at end of script</label><button class="toggle" id="tAutoStop"></button></div>
@@ -339,7 +351,16 @@ const SPEEDS = [15, 25, 35, 48, 62, 78, 96, 118, 145, 180]; // px/s at 44px text
 const defaults = { layout:'strip', speed:3, fsFull:44, fsStrip:24, lines:3, stripBg:.72, lh:1.35, margin:24, dim:.55,
   align:'left', mirror:false, guide:true, countdown:true, autohide:true,
   facing:'user', grid:false, recTop:true, autostop:true,
-  micMode:'talk', sens:6, hang:0.6 };
+  micMode:'talk', sens:6, hang:0.6,
+  res:'1080', fps:'30', audio:'natural', fit:'contain' };
+const RES = { '720': [1280, 720], '1080': [1920, 1080], '2160': [3840, 2160] };
+// Video bitrate per resolution (bits/s). High enough to look sharp, low enough that long takes fit in phone memory.
+function videoBitrate(){ const b = { '720': 6e6, '1080': 12e6, '2160': 30e6 }[S.res] || 12e6; return S.fps === '60' ? b * 1.5 : b; }
+function audioConstraints(){
+  return S.audio === 'voice'
+    ? { echoCancellation: true, noiseSuppression: true, autoGainControl: true }
+    : { echoCancellation: false, noiseSuppression: false, autoGainControl: false, sampleRate: { ideal: 48000 }, channelCount: { ideal: 2 } };
+}
 const saved = store.get('cue.settings', {});
 let S = Object.assign({}, defaults, saved);
 if (saved.fs && !saved.fsFull) S.fsFull = saved.fs; // migrate v1
@@ -556,6 +577,9 @@ function applySettings(){
   $('meterThr').style.left = Math.min(100, threshold() * 400) + '%';
   const seg = (id, v) => document.querySelectorAll(`#${id} button`).forEach(b => b.classList.toggle('sel', b.dataset.v === v));
   seg('sLayout', S.layout); seg('sAlign', S.align); seg('sFacing', S.facing); seg('sMic', S.micMode);
+  seg('sRes', S.res); seg('sFps', S.fps); seg('sAudio', S.audio); seg('sFit', S.fit);
+  P.classList.toggle('fit-contain', S.fit === 'contain');
+  $('sizeHint').textContent = `About ${Math.round(videoBitrate() * 60 / 8 / 1048576)} MB per minute`;
   [['tMirror','mirror'],['tGuide','guide'],['tCount','countdown'],['tHide','autohide'],['tGrid','grid'],['tRecTop','recTop'],['tAutoStop','autostop']]
     .forEach(([id, k]) => $(id).classList.toggle('on', !!S[k]));
 }
@@ -801,15 +825,35 @@ let recorder = null, recMime = '', chunks = [], recStart = 0, recTick = null, sh
 
 function camLive(){ return !!stream && stream.getVideoTracks().some(t => t.readyState === 'live'); }
 
+// Show what the camera actually delivers (phones may give less than asked).
+function showCamInfo(announce){
+  const el = $('camInfo');
+  const t = stream && stream.getVideoTracks()[0];
+  if (!t) { el.textContent = 'Camera off'; el.classList.remove('low'); return; }
+  const st = t.getSettings ? t.getSettings() : {};
+  if (!st.width || !st.height) { el.textContent = 'On'; return; }
+  const p = Math.min(st.width, st.height), fps = Math.round(st.frameRate || 0);
+  const label = p >= 2100 ? '4K' : p + 'p';
+  el.textContent = `${label}${fps ? ' · ' + fps + ' fps' : ''} (${st.width}×${st.height})`;
+  const low = p < Number(S.res) - 20 || (fps && fps < Number(S.fps) - 2);
+  el.classList.toggle('low', !!low);
+  if (announce && low) toast(`This camera gives ${label}${fps ? ' at ' + fps + ' fps' : ''}, the best it allows here.`);
+}
+
 async function startCam(){
   try {
     if (stream) { stream.getTracks().forEach(t => t.stop()); stream = null; }
     if (micStream) { micStream.getTracks().forEach(t => t.stop()); micStream = null; }
-    stream = await navigator.mediaDevices.getUserMedia({
-      video: { facingMode: S.facing, width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: 30 } },
-      audio: { echoCancellation: true, noiseSuppression: true }
-    });
+    const [w, h] = RES[S.res] || RES['1080'], fps = Number(S.fps) || 30;
+    const video = { facingMode: S.facing, width: { ideal: w }, height: { ideal: h }, frameRate: { ideal: fps } };
+    try { stream = await navigator.mediaDevices.getUserMedia({ video, audio: audioConstraints() }); }
+    catch (e) {
+      if (e && e.name === 'NotAllowedError') throw e;
+      // Some cameras reject the request outright; fall back to the camera's default mode.
+      stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: S.facing }, audio: true });
+    }
     const mine = stream;
+    showCamInfo(true);
     // iOS ends camera tracks when the app is interrupted (call, Control Centre, backgrounding).
     stream.getTracks().forEach(t => t.addEventListener('ended', () => { if (stream === mine) onCamInterrupted(); }));
     $('cam').srcObject = stream; await $('cam').play().catch(() => {});
@@ -830,6 +874,7 @@ function stopCam(){
   const s = stream; stream = null; camOn = false;
   if (s) s.getTracks().forEach(t => t.stop());
   P.classList.remove('cam-on'); $('pCam').classList.remove('on'); $('cam').srcObject = null;
+  showCamInfo(false);
   refreshAudio();
 }
 function onCamInterrupted(){
@@ -852,7 +897,8 @@ function makeRecorder(s){
   const cands = ['video/mp4', 'video/mp4;codecs=avc1', 'video/webm;codecs=vp9,opus', 'video/webm;codecs=vp8,opus', 'video/webm', ''];
   for (const m of cands) {
     if (m && !MediaRecorder.isTypeSupported(m)) continue;
-    for (const opts of [m ? { mimeType: m, videoBitsPerSecond: 6e6 } : { videoBitsPerSecond: 6e6 }, m ? { mimeType: m } : undefined]) {
+    const q = { videoBitsPerSecond: videoBitrate(), audioBitsPerSecond: 192000 };
+    for (const opts of [m ? { mimeType: m, ...q } : q, m ? { mimeType: m } : undefined]) {
       try { const r = new MediaRecorder(s, opts); recMime = m; return r; } catch (e) {}
     }
   }
@@ -1015,14 +1061,18 @@ bindRange('sLines', v => S.lines = v); bindRange('sBg', v => S.stripBg = v);
 bindRange('sLh', v => S.lh = v); bindRange('sMg', v => S.margin = v); bindRange('sDim', v => S.dim = v);
 bindRange('sSens', v => S.sens = v); bindRange('sHang', v => S.hang = v);
 function bindSeg(id, key, after){
-  $(id).onclick = e => { const b = e.target.closest('button'); if (!b || S[key] === b.dataset.v) return; S[key] = b.dataset.v; changed(); after && after(); };
+  $(id).onclick = e => {
+    const b = e.target.closest('button'); if (!b || S[key] === b.dataset.v) return;
+    if (after && after.camera && isRecording()) { toast('Stop recording first'); return; }
+    S[key] = b.dataset.v; changed(); after && after();
+  };
 }
-bindSeg('sLayout', 'layout'); bindSeg('sAlign', 'align');
+bindSeg('sLayout', 'layout'); bindSeg('sAlign', 'align'); bindSeg('sFit', 'fit');
 bindSeg('sMic', 'micMode', () => { if (voiceOn || talkOn) { stopMic(); setPlaying(false); toast('Mic mode changed. Tap the mic again.'); } });
-bindSeg('sFacing', 'facing', async () => {
-  if (isRecording()) { toast('Stop recording first'); return; }
-  if (camOn) { stopCam(); await startCam(); }
-});
+// Camera settings: restart the camera so the new mode takes effect right away.
+const restartCam = async () => { if (camOn) await startCam(); };
+restartCam.camera = true;
+['sFacing:facing', 'sRes:res', 'sFps:fps', 'sAudio:audio'].forEach(p => { const [id, key] = p.split(':'); bindSeg(id, key, restartCam); });
 [['tMirror','mirror'],['tGuide','guide'],['tCount','countdown'],['tHide','autohide'],['tGrid','grid'],['tRecTop','recTop'],['tAutoStop','autostop']]
   .forEach(([id, key]) => { $(id).onclick = () => { S[key] = !S[key]; changed(); }; });
 
