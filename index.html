@@ -138,6 +138,24 @@ input,textarea{font:inherit;color:inherit}
 .zb.on{color:var(--accent);background:rgba(0,0,0,.65);font-size:13px}
 .zb.flip{display:grid;place-items:center;padding:0;width:36px}
 .zb.flip svg{width:19px;height:19px}
+.zb.flip.on{color:var(--accent)}
+#camPanel{position:absolute;left:10px;right:10px;bottom:calc(var(--sab) + 132px);display:none;flex-direction:column;
+  background:rgba(22,22,29,.9);backdrop-filter:blur(18px);-webkit-backdrop-filter:blur(18px);border:1px solid rgba(255,255,255,.08);
+  border-radius:18px;padding:6px 14px;transition:opacity .3s}
+#prompter.cam-on #camPanel.open{display:flex}
+#prompter.hide-ui #camPanel{opacity:0;pointer-events:none}
+.cp-row{display:flex;align-items:center;gap:10px;padding:8px 0;border-bottom:1px solid rgba(255,255,255,.07);font-size:14px}
+.cp-row:last-child{border-bottom:0}
+.cp-row>span{width:92px;flex:none;color:var(--muted)}
+.cp-row input[type=range]{flex:1;min-width:0;accent-color:var(--accent)}
+.cp-row b{width:40px;text-align:right;font-variant-numeric:tabular-nums;font-size:13px}
+.cp-row .seg{margin-left:auto}
+.cp-row .toggle{margin-left:auto}
+.cp-note{color:var(--muted);font-size:13px;padding:8px 0;line-height:1.4}
+.cp-foot{display:flex;justify-content:space-between;align-items:center;padding:8px 0}
+#focusBox{position:absolute;width:76px;height:76px;margin:-38px 0 0 -38px;border:1.5px solid var(--accent);border-radius:4px;
+  pointer-events:none;opacity:0;transform:scale(1.4);transition:opacity .2s,transform .25s}
+#focusBox.show{opacity:1;transform:scale(1)}
 #count{position:absolute;inset:0;display:none;place-items:center;font-size:140px;font-weight:800;color:var(--accent);
   background:rgba(0,0,0,.35);pointer-events:none}
 #count.show{display:grid}
@@ -243,6 +261,8 @@ input,textarea{font:inherit;color:inherit}
     <div class="pill" id="meterPill">🎙<span class="meter" id="meter"><i id="meterBar"></i><b id="meterThr"></b></span></div>
     <div class="pill" id="timePill"><span id="timeLeft">0:00</span> left</div>
   </div>
+  <div id="focusBox"></div>
+  <div id="camPanel"></div>
   <div id="zoomBar"></div>
   <div id="count">3</div>
   <div id="bar">
@@ -361,7 +381,7 @@ const defaults = { layout:'strip', speed:3, fsFull:44, fsStrip:24, lines:3, stri
   align:'left', mirror:false, guide:true, countdown:true, autohide:true,
   facing:'user', grid:false, recTop:true, autostop:true,
   micMode:'talk', sens:6, hang:0.6,
-  res:'1080', fps:'30', audio:'natural', fit:'contain', zoomBack:1, zoomFront:1, lens:'' };
+  res:'1080', fps:'30', audio:'natural', fit:'contain', zoomBack:1, zoomFront:1, lens:'', ev:0 };
 const RES = { '720': [1280, 720], '1080': [1920, 1080], '2160': [3840, 2160] };
 // Video bitrate per resolution (bits/s). High enough to look sharp, low enough that long takes fit in phone memory.
 function videoBitrate(){ const b = { '720': 6e6, '1080': 12e6, '2160': 30e6 }[S.res] || 12e6; return S.fps === '60' ? b * 1.5 : b; }
@@ -675,7 +695,12 @@ scroller.addEventListener('scroll', () => {
 
 function onTap(){ if (Date.now() - pinchedAt < 500) return; if (voiceOn) { showUI(); scheduleHide(); return; } togglePlay(); }
 scroller.addEventListener('click', onTap);
-$('tapzone').addEventListener('click', onTap);
+// With the camera on, tapping the picture focuses there (like the Camera app); tap the text strip to play/pause.
+$('tapzone').addEventListener('click', e => {
+  if (camOn && camCtl && camCtl.poi && Date.now() - pinchedAt > 500) { focusAt(e.clientX, e.clientY); showUI(); scheduleHide(); return; }
+  onTap();
+});
+$('camPanel').addEventListener('pointerdown', () => { showUI(); clearTimeout(hideTimer); });
 
 function showUI(){ P.classList.remove('hide-ui'); clearTimeout(hideTimer); }
 function scheduleHide(){
@@ -859,6 +884,7 @@ async function startCam(){
     if (S.facing === 'environment') await chooseBackLens();
     const mine = stream;
     setupZoom();
+    setupCamControls();
     showCamInfo(true);
     // iOS ends camera tracks when the app is interrupted (call, Control Centre, backgrounding).
     stream.getTracks().forEach(t => t.addEventListener('ended', () => { if (stream === mine) onCamInterrupted(); }));
@@ -881,7 +907,7 @@ function stopCam(){
   const s = stream; stream = null; camOn = false;
   if (s) s.getTracks().forEach(t => t.stop());
   P.classList.remove('cam-on'); $('pCam').classList.remove('on'); $('cam').srcObject = null;
-  zoomInfo = null; renderZoomBar();
+  zoomInfo = null; camCtl = null; $('camPanel').classList.remove('open'); renderCamPanel(); renderZoomBar();
   showCamInfo(false);
   refreshAudio();
 }
@@ -986,6 +1012,7 @@ function renderZoomBar(){
   if (S.facing === 'user' && cams.some(d => isBack(d.label) && hasUltra(d.label))) {
     html = `<button class="zb" data-half="1" aria-label="Back camera 0.5x">.5×</button>` + html;
   }
+  html += `<button class="zb flip ${$('camPanel').classList.contains('open') ? 'on' : ''}" data-adj="1" aria-label="Exposure and focus"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg></button>`;
   html += `<button class="zb flip" data-flip="1" aria-label="Switch camera"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7h3l2-3h8l2 3h3v13H3z"/><path d="M9 13a3 3 0 015-2.2M15 13a3 3 0 01-5 2.2"/><path d="M14 9v2h-2M10 17v-2h2"/></svg></button>`;
   zb.innerHTML = html;
 }
@@ -993,6 +1020,7 @@ $('zoomBar').addEventListener('click', async e => {
   const b = e.target.closest('button'); if (!b) return;
   showUI(); scheduleHide();
   if (b.dataset.z) { setZoom(Number(b.dataset.z)); return; }
+  if (b.dataset.adj) { $('camPanel').classList.toggle('open'); renderCamPanel(); renderZoomBar(); return; }
   if (isRecording()) { toast('Stop recording to switch cameras'); return; }
   if (b.dataset.lens) { S.lens = b.dataset.lens; saveSettings(); await startCam(); return; }
   if (b.dataset.half) {
@@ -1012,6 +1040,128 @@ P.addEventListener('touchmove', e => {
 }, { passive: false });
 P.addEventListener('touchend', e => { if (pinch && e.touches.length < 2) { pinch = null; pinchedAt = Date.now(); saveSettings(); } });
 document.addEventListener('gesturestart', e => e.preventDefault());
+
+/* ---------------- Exposure, focus, white balance, torch ----------------
+   Only controls the camera actually reports are shown; the browser decides what a web app may change. */
+let camCtl = null, torchOn = false, focusLocked = false, wbLocked = false, focusTimer = 0;
+function camCaps(){ const t = vTrack(stream); return t && t.getCapabilities ? t.getCapabilities() : {}; }
+function camSettings(){ const t = vTrack(stream); return t && t.getSettings ? t.getSettings() : {}; }
+async function applyCam(obj){
+  const t = vTrack(stream); if (!t) return false;
+  try { await t.applyConstraints({ advanced: [obj] }); return true; } catch (e) { return false; }
+}
+const range = r => r && typeof r.min === 'number' && r.max > r.min ? r : null;
+function setupCamControls(){
+  const c = camCaps();
+  const sc = (navigator.mediaDevices.getSupportedConstraints && navigator.mediaDevices.getSupportedConstraints()) || {};
+  const has = (k, v) => Array.isArray(c[k]) && c[k].includes(v);
+  camCtl = {
+    ev: range(c.exposureCompensation),
+    expModes: c.exposureMode || [],
+    focusModes: c.focusMode || [],
+    focusDist: has('focusMode', 'manual') ? range(c.focusDistance) : null,
+    focusLock: has('focusMode', 'manual') || (has('focusMode', 'single-shot') && has('focusMode', 'continuous')),
+    wb: has('whiteBalanceMode', 'manual') && has('whiteBalanceMode', 'continuous'),
+    torch: c.torch === true || (Array.isArray(c.torch) && c.torch.includes(true)),
+    poi: !!sc.pointsOfInterest && (has('focusMode', 'single-shot') || has('focusMode', 'continuous') || has('exposureMode', 'continuous'))
+  };
+  torchOn = false; focusLocked = false; wbLocked = false;
+  if (camCtl.ev && S.ev) setEV(S.ev);
+  renderCamPanel();
+}
+function camCtlCount(){ return camCtl ? [camCtl.ev, camCtl.focusLock, camCtl.wb, camCtl.torch, camCtl.poi].filter(Boolean).length : 0; }
+function fmtEV(v){ return (v > 0 ? '+' : v < 0 ? '−' : '±') + Math.abs(v).toFixed(1); }
+function setEV(v){
+  if (!camCtl || !camCtl.ev) return;
+  const r = camCtl.ev, step = r.step || 0.1;
+  v = Math.max(r.min, Math.min(r.max, Math.round(v / step) * step));
+  S.ev = Math.round(v * 100) / 100; saveSettings();
+  const o = { exposureCompensation: S.ev };
+  if (camCtl.expModes.includes('continuous')) o.exposureMode = 'continuous';
+  applyCam(o);
+  const out = $('cpEvV'); if (out) out.textContent = fmtEV(S.ev);
+}
+async function setFocusLock(lock){
+  if (!camCtl) return;
+  if (lock) {
+    if (camCtl.focusModes.includes('manual')) {
+      const d = camSettings().focusDistance;
+      await applyCam(d != null ? { focusMode: 'manual', focusDistance: d } : { focusMode: 'manual' });
+    } else await applyCam({ focusMode: 'single-shot' }); // focuses once, then holds
+  } else await applyCam({ focusMode: 'continuous' });
+  focusLocked = lock; renderCamPanel();
+}
+async function focusAt(cx, cy){
+  const v = $('cam'), r = v.getBoundingClientRect();
+  const vw = v.videoWidth || r.width, vh = v.videoHeight || r.height;
+  const scale = S.fit === 'contain' ? Math.min(r.width / vw, r.height / vh) : Math.max(r.width / vw, r.height / vh);
+  const dw = vw * scale, dh = vh * scale;
+  let x = (cx - r.left - (r.width - dw) / 2) / dw, y = (cy - r.top - (r.height - dh) / 2) / dh;
+  if (x < 0 || x > 1 || y < 0 || y > 1) return; // tapped the black bars
+  if (S.facing === 'user') x = 1 - x; // preview is mirrored
+  const o = { pointsOfInterest: [{ x, y }] };
+  if (camCtl.focusModes.includes('single-shot')) o.focusMode = 'single-shot';
+  else if (camCtl.focusModes.includes('continuous')) o.focusMode = 'continuous';
+  if (camCtl.expModes.includes('single-shot')) o.exposureMode = 'single-shot';
+  else if (camCtl.expModes.includes('continuous')) o.exposureMode = 'continuous';
+  const box = $('focusBox');
+  box.style.left = cx + 'px'; box.style.top = cy + 'px';
+  box.classList.remove('show'); void box.offsetWidth; box.classList.add('show');
+  clearTimeout(focusTimer); focusTimer = setTimeout(() => box.classList.remove('show'), 1200);
+  focusLocked = o.focusMode === 'single-shot';
+  await applyCam(o);
+  renderCamPanel();
+}
+function renderCamPanel(){
+  const p = $('camPanel');
+  if (!camCtl || !p.classList.contains('open')) { p.innerHTML = ''; return; }
+  let h = '';
+  if (camCtl.ev) {
+    const r = camCtl.ev;
+    h += `<div class="cp-row"><span>Exposure</span><input type="range" id="cpEv" min="${r.min}" max="${r.max}" step="${r.step || 0.1}" value="${S.ev}"><b id="cpEvV">${fmtEV(S.ev)}</b></div>`;
+  }
+  if (camCtl.focusLock) {
+    h += `<div class="cp-row"><span>Focus</span><div class="seg" id="cpFocus"><button data-v="auto" class="${focusLocked ? '' : 'sel'}">Auto</button><button data-v="lock" class="${focusLocked ? 'sel' : ''}">Lock</button></div></div>`;
+  }
+  if (camCtl.focusDist) {
+    const r = camCtl.focusDist, d = camSettings().focusDistance ?? r.min;
+    h += `<div class="cp-row"><span>Focus distance</span><input type="range" id="cpFd" min="${r.min}" max="${r.max}" step="${r.step || (r.max - r.min) / 100}" value="${d}"><b>${focusLocked ? 'Manual' : 'Auto'}</b></div>`;
+  }
+  if (camCtl.wb) {
+    h += `<div class="cp-row"><span>White balance</span><div class="seg" id="cpWb"><button data-v="auto" class="${wbLocked ? '' : 'sel'}">Auto</button><button data-v="lock" class="${wbLocked ? 'sel' : ''}">Lock</button></div></div>`;
+  }
+  if (camCtl.torch) {
+    h += `<div class="cp-row"><span>Light</span><button class="toggle ${torchOn ? 'on' : ''}" id="cpTorch" aria-label="Flashlight"></button></div>`;
+  }
+  if (camCtl.poi) h += `<div class="cp-note">Tap the picture to focus and set brightness on that spot.</div>`;
+  if (!camCtlCount()) {
+    h += `<div class="cp-note">Safari on this phone doesn't let web apps change exposure or focus yet, so the camera handles them automatically. Good light facing you gives the best picture.</div>`;
+  } else {
+    h += `<div class="cp-foot"><span class="cp-note" style="padding:0">Settings apply while recording too.</span><button class="small" id="cpReset">Reset</button></div>`;
+  }
+  p.innerHTML = h;
+}
+$('camPanel').addEventListener('input', e => {
+  if (e.target.id === 'cpEv') { setEV(Number(e.target.value)); return; }
+  if (e.target.id === 'cpFd') { focusLocked = true; applyCam({ focusMode: 'manual', focusDistance: Number(e.target.value) }); const b = e.target.nextElementSibling; if (b) b.textContent = 'Manual'; }
+});
+$('camPanel').addEventListener('click', async e => {
+  const b = e.target.closest('button'); if (!b) return;
+  if (b.closest('#cpFocus')) { await setFocusLock(b.dataset.v === 'lock'); return; }
+  if (b.closest('#cpWb')) { wbLocked = b.dataset.v === 'lock'; await applyCam({ whiteBalanceMode: wbLocked ? 'manual' : 'continuous' }); renderCamPanel(); return; }
+  if (b.id === 'cpTorch') {
+    const want = !torchOn;
+    if (await applyCam({ torch: want })) torchOn = want; else toast('Could not switch the light on');
+    renderCamPanel(); return;
+  }
+  if (b.id === 'cpReset') {
+    if (camCtl.ev) setEV(0);
+    if (camCtl.focusLock) await setFocusLock(false);
+    if (camCtl.wb) { wbLocked = false; await applyCam({ whiteBalanceMode: 'continuous' }); }
+    if (torchOn) { await applyCam({ torch: false }); torchOn = false; }
+    renderCamPanel(); toast('Camera back to automatic');
+  }
+});
 function onCamInterrupted(){
   if (recState === 'recording') { stopRecording(); toast('Camera was interrupted. Your take up to that point is kept.'); }
   stopCam();
