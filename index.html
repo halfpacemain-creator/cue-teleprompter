@@ -130,6 +130,14 @@ input,textarea{font:inherit;color:inherit}
 .cb.recbtn.recording .ring i{border-radius:3px;width:11px;height:11px}
 .speed{display:flex;flex-direction:column;align-items:center;font-size:10px;color:var(--muted);flex:none;width:32px}
 .speed b{color:var(--text);font-size:15px}
+#zoomBar{position:absolute;left:50%;bottom:calc(var(--sab) + 84px);transform:translateX(-50%);display:none;gap:6px;align-items:center;
+  background:rgba(0,0,0,.45);backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);border-radius:999px;padding:4px;transition:opacity .3s}
+#prompter.cam-on #zoomBar{display:flex}
+#prompter.hide-ui #zoomBar{opacity:0;pointer-events:none}
+.zb{min-width:36px;height:36px;padding:0 6px;border-radius:18px;font-size:12px;font-weight:700;background:rgba(255,255,255,.1);font-variant-numeric:tabular-nums}
+.zb.on{color:var(--accent);background:rgba(0,0,0,.65);font-size:13px}
+.zb.flip{display:grid;place-items:center;padding:0;width:36px}
+.zb.flip svg{width:19px;height:19px}
 #count{position:absolute;inset:0;display:none;place-items:center;font-size:140px;font-weight:800;color:var(--accent);
   background:rgba(0,0,0,.35);pointer-events:none}
 #count.show{display:grid}
@@ -235,6 +243,7 @@ input,textarea{font:inherit;color:inherit}
     <div class="pill" id="meterPill">🎙<span class="meter" id="meter"><i id="meterBar"></i><b id="meterThr"></b></span></div>
     <div class="pill" id="timePill"><span id="timeLeft">0:00</span> left</div>
   </div>
+  <div id="zoomBar"></div>
   <div id="count">3</div>
   <div id="bar">
     <button class="cb" id="pMenu" aria-label="Menu and settings">
@@ -352,7 +361,7 @@ const defaults = { layout:'strip', speed:3, fsFull:44, fsStrip:24, lines:3, stri
   align:'left', mirror:false, guide:true, countdown:true, autohide:true,
   facing:'user', grid:false, recTop:true, autostop:true,
   micMode:'talk', sens:6, hang:0.6,
-  res:'1080', fps:'30', audio:'natural', fit:'contain' };
+  res:'1080', fps:'30', audio:'natural', fit:'contain', zoomBack:1, zoomFront:1, lens:'' };
 const RES = { '720': [1280, 720], '1080': [1920, 1080], '2160': [3840, 2160] };
 // Video bitrate per resolution (bits/s). High enough to look sharp, low enough that long takes fit in phone memory.
 function videoBitrate(){ const b = { '720': 6e6, '1080': 12e6, '2160': 30e6 }[S.res] || 12e6; return S.fps === '60' ? b * 1.5 : b; }
@@ -664,7 +673,7 @@ scroller.addEventListener('scroll', () => {
   }
 }, { passive: true });
 
-function onTap(){ if (voiceOn) { showUI(); scheduleHide(); return; } togglePlay(); }
+function onTap(){ if (Date.now() - pinchedAt < 500) return; if (voiceOn) { showUI(); scheduleHide(); return; } togglePlay(); }
 scroller.addEventListener('click', onTap);
 $('tapzone').addEventListener('click', onTap);
 
@@ -844,20 +853,18 @@ async function startCam(){
   try {
     if (stream) { stream.getTracks().forEach(t => t.stop()); stream = null; }
     if (micStream) { micStream.getTracks().forEach(t => t.stop()); micStream = null; }
-    const [w, h] = RES[S.res] || RES['1080'], fps = Number(S.fps) || 30;
-    const video = { facingMode: S.facing, width: { ideal: w }, height: { ideal: h }, frameRate: { ideal: fps } };
-    try { stream = await navigator.mediaDevices.getUserMedia({ video, audio: audioConstraints() }); }
-    catch (e) {
-      if (e && e.name === 'NotAllowedError') throw e;
-      // Some cameras reject the request outright; fall back to the camera's default mode.
-      stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: S.facing }, audio: true });
-    }
+    stream = await openCamera(null);
+    await listCams(); // camera names are only visible after permission is granted
+    // Back camera: switch to the lens setup that allows 0.5x (ultra-wide) and zoom.
+    if (S.facing === 'environment') await chooseBackLens();
     const mine = stream;
+    setupZoom();
     showCamInfo(true);
     // iOS ends camera tracks when the app is interrupted (call, Control Centre, backgrounding).
     stream.getTracks().forEach(t => t.addEventListener('ended', () => { if (stream === mine) onCamInterrupted(); }));
     $('cam').srcObject = stream; await $('cam').play().catch(() => {});
     camOn = true; P.classList.add('cam-on'); $('pCam').classList.add('on');
+    renderZoomBar();
     await refreshAudio();
     return true;
   } catch (e) {
@@ -874,9 +881,137 @@ function stopCam(){
   const s = stream; stream = null; camOn = false;
   if (s) s.getTracks().forEach(t => t.stop());
   P.classList.remove('cam-on'); $('pCam').classList.remove('on'); $('cam').srcObject = null;
+  zoomInfo = null; renderZoomBar();
   showCamInfo(false);
   refreshAudio();
 }
+
+/* ---------------- Lenses & zoom ----------------
+   iPhones expose each back lens as its own camera, plus "virtual" cameras
+   (Dual Wide / Triple) that cover ultra-wide → telephoto with one zoom control.
+   On those, zoom 1 = 0.5x, 2 = 1x, 6 = 3x (like the Camera app). */
+let cams = [], virtualOK = null, zoomInfo = null, zoomRaf = 0, pinch = null, pinchedAt = 0;
+
+async function openCamera(deviceId){
+  const [w, h] = RES[S.res] || RES['1080'], fps = Number(S.fps) || 30;
+  const video = { width: { ideal: w }, height: { ideal: h }, frameRate: { ideal: fps } };
+  if (deviceId) video.deviceId = { exact: deviceId }; else video.facingMode = S.facing;
+  try { return await navigator.mediaDevices.getUserMedia({ video, audio: audioConstraints() }); }
+  catch (e) {
+    if (e && e.name === 'NotAllowedError') throw e;
+    // Some cameras reject the request outright; fall back to the camera's default mode.
+    const v = deviceId ? { deviceId: { exact: deviceId } } : { facingMode: S.facing };
+    return await navigator.mediaDevices.getUserMedia({ video: v, audio: true });
+  }
+}
+function stopStream(s){ try { s && s.getTracks().forEach(t => t.stop()); } catch (_) {} }
+function vTrack(s){ return s && s.getVideoTracks()[0]; }
+function zoomCaps(s){ const t = vTrack(s); const c = t && t.getCapabilities ? t.getCapabilities() : {}; return c.zoom && c.zoom.max > c.zoom.min ? c.zoom : null; }
+const isBack = l => /back|rear|environment|arrière|rück|trasera|पीछे/i.test(l);
+const isVirtual = l => /dual|triple/i.test(l);
+const hasUltra = l => /ultra|dual wide|triple/i.test(l);
+async function listCams(){
+  try { cams = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === 'videoinput' && d.label); } catch (_) { cams = []; }
+  return cams;
+}
+async function swapTo(deviceId){
+  stopStream(stream); stream = null;
+  try { stream = await openCamera(deviceId); return true; }
+  catch (e) { stream = await openCamera(null); return false; }
+}
+async function chooseBackLens(){
+  await listCams();
+  const back = cams.filter(d => isBack(d.label));
+  const cur = (vTrack(stream) || {}).label || '';
+  if (S.lens) { // a specific lens the user picked (phones without zoom support)
+    const d = back.find(x => x.label === S.lens);
+    if (d && d.label !== cur) await swapTo(d.deviceId);
+    return;
+  }
+  if (virtualOK === false) return;
+  const v = back.find(d => /triple/i.test(d.label)) || back.find(d => /dual wide/i.test(d.label)) || back.find(d => /dual/i.test(d.label));
+  if (!v) { virtualOK = false; return; }
+  if (v.label !== cur && !(await swapTo(v.deviceId))) { virtualOK = false; return; }
+  if (zoomCaps(stream)) { virtualOK = true; return; }
+  // Zoom isn't supported here: go back to the normal camera and offer lens buttons instead.
+  virtualOK = false; await swapTo(null);
+}
+
+function zoomKey(){ return S.facing === 'environment' ? 'zoomBack' : 'zoomFront'; }
+function setupZoom(){
+  zoomInfo = null;
+  const t = vTrack(stream); const label = (t && t.label) || '';
+  const caps = zoomCaps(stream);
+  if (caps) {
+    const mul = hasUltra(label) && isVirtual(label) ? 0.5 : 1;
+    zoomInfo = { mode: 'zoom', mul, min: caps.min * mul, max: Math.min(caps.max * mul, 15) };
+    setZoom(S[zoomKey()] || 1);
+  } else if (S.facing === 'environment') {
+    const lenses = cams.filter(d => isBack(d.label) && !isVirtual(d.label)).map(d => ({
+      id: d.deviceId, label: d.label,
+      x: /ultra/i.test(d.label) ? 0.5 : /tele/i.test(d.label) ? 3 : 1,
+      name: /ultra/i.test(d.label) ? '.5×' : /tele/i.test(d.label) ? 'Tele' : '1×'
+    })).sort((a, b) => a.x - b.x);
+    if (lenses.length > 1) zoomInfo = { mode: 'lens', lenses, current: label };
+  }
+  renderZoomBar();
+}
+function curZoom(){ return zoomInfo && zoomInfo.mode === 'zoom' ? (S[zoomKey()] || 1) : 1; }
+function setZoom(z, live){
+  if (!zoomInfo || zoomInfo.mode !== 'zoom') return;
+  z = Math.max(zoomInfo.min, Math.min(zoomInfo.max, z));
+  S[zoomKey()] = Math.round(z * 100) / 100;
+  if (!zoomRaf) zoomRaf = requestAnimationFrame(() => {
+    zoomRaf = 0;
+    const t = vTrack(stream); if (!t || !zoomInfo) return;
+    t.applyConstraints({ advanced: [{ zoom: curZoom() / zoomInfo.mul }] }).catch(() => {});
+  });
+  renderZoomBar();
+  if (!live) saveSettings();
+}
+function fmtZoom(z){ const r = Math.round(z * 10) / 10; return (r < 1 ? String(r).replace(/^0/, '') : String(r)) + '×'; }
+function renderZoomBar(){
+  const zb = $('zoomBar');
+  if (!camOn) { zb.innerHTML = ''; return; }
+  let html = '';
+  if (zoomInfo && zoomInfo.mode === 'zoom') {
+    const z = curZoom();
+    const presets = [0.5, 1, 2, 3, 5].filter(p => p >= zoomInfo.min - 0.01 && p <= zoomInfo.max + 0.01);
+    const active = presets.filter(p => p <= z + 0.01).pop();
+    html = presets.map(p => `<button class="zb ${p === active ? 'on' : ''}" data-z="${p}">${p === active ? fmtZoom(z) : fmtZoom(p).replace('×', '')}</button>`).join('');
+  } else if (zoomInfo && zoomInfo.mode === 'lens') {
+    html = zoomInfo.lenses.map(l => `<button class="zb ${l.label === zoomInfo.current ? 'on' : ''}" data-lens="${esc(l.label)}">${l.name}</button>`).join('');
+  }
+  // On the front camera, offer a shortcut to the back ultra-wide (0.5x) if this phone has one.
+  if (S.facing === 'user' && cams.some(d => isBack(d.label) && hasUltra(d.label))) {
+    html = `<button class="zb" data-half="1" aria-label="Back camera 0.5x">.5×</button>` + html;
+  }
+  html += `<button class="zb flip" data-flip="1" aria-label="Switch camera"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7h3l2-3h8l2 3h3v13H3z"/><path d="M9 13a3 3 0 015-2.2M15 13a3 3 0 01-5 2.2"/><path d="M14 9v2h-2M10 17v-2h2"/></svg></button>`;
+  zb.innerHTML = html;
+}
+$('zoomBar').addEventListener('click', async e => {
+  const b = e.target.closest('button'); if (!b) return;
+  showUI(); scheduleHide();
+  if (b.dataset.z) { setZoom(Number(b.dataset.z)); return; }
+  if (isRecording()) { toast('Stop recording to switch cameras'); return; }
+  if (b.dataset.lens) { S.lens = b.dataset.lens; saveSettings(); await startCam(); return; }
+  if (b.dataset.half) {
+    S.facing = 'environment'; S.zoomBack = 0.5;
+    if (S.lens) { const u = cams.find(d => isBack(d.label) && /ultra/i.test(d.label)); if (u) S.lens = u.label; }
+    changed(); await startCam(); return;
+  }
+  if (b.dataset.flip) { S.facing = S.facing === 'user' ? 'environment' : 'user'; changed(); await startCam(); }
+});
+// Pinch to zoom, like the Camera app.
+const touchDist = e => Math.hypot(e.touches[0].clientX - e.touches[1].clientX, e.touches[0].clientY - e.touches[1].clientY);
+P.addEventListener('touchstart', e => {
+  if (e.touches.length === 2 && camOn && zoomInfo && zoomInfo.mode === 'zoom') { pinch = { d: touchDist(e), z: curZoom() }; e.preventDefault(); }
+}, { passive: false });
+P.addEventListener('touchmove', e => {
+  if (pinch && e.touches.length === 2) { e.preventDefault(); setZoom(pinch.z * touchDist(e) / pinch.d, true); }
+}, { passive: false });
+P.addEventListener('touchend', e => { if (pinch && e.touches.length < 2) { pinch = null; pinchedAt = Date.now(); saveSettings(); } });
+document.addEventListener('gesturestart', e => e.preventDefault());
 function onCamInterrupted(){
   if (recState === 'recording') { stopRecording(); toast('Camera was interrupted. Your take up to that point is kept.'); }
   stopCam();
