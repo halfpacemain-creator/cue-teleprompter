@@ -202,6 +202,9 @@ input,textarea{font:inherit;color:inherit}
 .note-muted{color:var(--muted);font-size:13px;margin:10px 0 0}
 .clip-status{color:var(--muted);font-size:13px;margin:-4px 0 12px}
 .clip-status.warn{color:var(--accent)}
+.clip-diag{margin:-6px 0 12px;font-size:12px;color:var(--muted)}
+.clip-diag summary{cursor:pointer;padding:4px 0}
+.clip-diag pre{white-space:pre-wrap;word-break:break-word;background:var(--panel2);border-radius:10px;padding:10px;margin:6px 0 0;font:12px/1.5 ui-monospace,Menlo,monospace;color:var(--text)}
 #toast{position:fixed;left:50%;bottom:calc(var(--sab) + 100px);transform:translateX(-50%);background:#2b2b36;padding:10px 16px;
   border-radius:12px;font-size:14px;opacity:0;transition:opacity .3s;pointer-events:none;z-index:40;max-width:86vw;text-align:center}
 #toast.show{opacity:1}
@@ -358,6 +361,7 @@ input,textarea{font:inherit;color:inherit}
   <div class="sheet-head"><h2 id="clipTitle">Your take</h2><span class="stats" id="clipInfo"></span></div>
   <video id="clipVideo" playsinline controls preload="metadata"></video>
   <p class="clip-status" id="clipStatus"></p>
+  <details class="clip-diag"><summary>Take details</summary><pre id="clipDiag"></pre></details>
   <div class="btnrow">
     <button class="ghost danger" id="clipDelete">Delete</button>
     <button class="ghost" id="clipRetake">New take</button>
@@ -384,11 +388,12 @@ const defaults = { layout:'strip', speed:3, fsFull:44, fsStrip:24, lines:3, stri
   res:'1080', fps:'30', audio:'natural', fit:'contain', zoomBack:1, zoomFront:1, lens:'', ev:0 };
 const RES = { '720': [1280, 720], '1080': [1920, 1080], '2160': [3840, 2160] };
 // Video bitrate per resolution (bits/s). High enough to look sharp, low enough that long takes fit in phone memory.
-function videoBitrate(){ const b = { '720': 6e6, '1080': 12e6, '2160': 30e6 }[S.res] || 12e6; return S.fps === '60' ? b * 1.5 : b; }
+// Sharp but within what the iPhone's hardware encoder sustains comfortably.
+function videoBitrate(){ const b = { '720': 5e6, '1080': 8e6, '2160': 25e6 }[S.res] || 8e6; return S.fps === '60' ? b * 1.4 : b; }
 function audioConstraints(){
   return S.audio === 'voice'
     ? { echoCancellation: true, noiseSuppression: true, autoGainControl: true }
-    : { echoCancellation: false, noiseSuppression: false, autoGainControl: false, sampleRate: { ideal: 48000 }, channelCount: { ideal: 2 } };
+    : { echoCancellation: false, noiseSuppression: false, autoGainControl: false };
 }
 const saved = store.get('cue.settings', {});
 let S = Object.assign({}, defaults, saved);
@@ -821,7 +826,10 @@ let actx = null, analyser = null, abuf = null, level = 0, srcNode = null;
 // Connect the analyser to the camera's audio if the camera is on, else to a mic-only stream when Talk to scroll needs it.
 async function refreshAudio(){
   let src = null;
-  if (camOn && stream && stream.getAudioTracks().length) src = stream;
+  // While recording, keep Web Audio off the camera's mic unless Talk to scroll needs it:
+  // on iPhone it can disturb the capture session and stall the recorded video.
+  const quietForRec = recState === 'recording' && !talkOn;
+  if (camOn && stream && stream.getAudioTracks().length && !quietForRec) src = stream;
   if (src && micStream) { micStream.getTracks().forEach(t => t.stop()); micStream = null; }
   if (!src && talkOn && !reviewing) {
     if (!micStream) {
@@ -977,6 +985,9 @@ async function chooseBackLens(){
     return;
   }
   if (virtualOK === false) return;
+  // Default to the normal wide camera (the most reliable for recording).
+  // Only switch to the multi-lens camera when the user asks for 0.5x.
+  if (!((S.zoomBack || 1) < 1)) return;
   const v = back.find(d => /triple/i.test(d.label)) || back.find(d => /dual wide/i.test(d.label)) || back.find(d => /dual/i.test(d.label));
   if (!v) { virtualOK = false; return; }
   if (v.label !== cur && !(await swapTo(v.deviceId))) { virtualOK = false; return; }
@@ -993,7 +1004,9 @@ function setupZoom(){
   if (caps) {
     const mul = hasUltra(label) && isVirtual(label) ? 0.5 : 1;
     zoomInfo = { mode: 'zoom', mul, min: caps.min * mul, max: Math.min(caps.max * mul, 15) };
-    setZoom(S[zoomKey()] || 1);
+    // Don't touch the camera unless a non-default zoom is actually wanted.
+    const want = S[zoomKey()] || 1;
+    if (mul !== 1 || Math.abs(want - 1) > 0.01) setZoom(want, false, true); else S[zoomKey()] = 1;
   } else if (S.facing === 'environment') {
     const lenses = cams.filter(d => isBack(d.label) && !isVirtual(d.label)).map(d => ({
       id: d.deviceId, label: d.label,
@@ -1005,8 +1018,10 @@ function setupZoom(){
   renderZoomBar();
 }
 function curZoom(){ return zoomInfo && zoomInfo.mode === 'zoom' ? (S[zoomKey()] || 1) : 1; }
-function setZoom(z, live){
+function setZoom(z, live, force){
   if (!zoomInfo || zoomInfo.mode !== 'zoom') return;
+  // Changing the camera mid-take can freeze the recorded video on iPhone.
+  if (isRecording() && !force) { if (!live) toast('Set the zoom before you start recording'); return; }
   z = Math.max(zoomInfo.min, Math.min(zoomInfo.max, z));
   S[zoomKey()] = Math.round(z * 100) / 100;
   if (!zoomRaf) zoomRaf = requestAnimationFrame(() => {
@@ -1031,7 +1046,8 @@ function renderZoomBar(){
     html = zoomInfo.lenses.map(l => `<button class="zb ${l.label === zoomInfo.current ? 'on' : ''}" data-lens="${esc(l.label)}">${l.name}</button>`).join('');
   }
   // On the front camera, offer a shortcut to the back ultra-wide (0.5x) if this phone has one.
-  if (S.facing === 'user' && cams.some(d => isBack(d.label) && hasUltra(d.label))) {
+  const onWideOnly = zoomInfo && zoomInfo.mode === 'zoom' && zoomInfo.min > 0.6;
+  if ((S.facing === 'user' || onWideOnly) && cams.some(d => isBack(d.label) && hasUltra(d.label))) {
     html = `<button class="zb" data-half="1" aria-label="Back camera 0.5x">.5×</button>` + html;
   }
   html += `<button class="zb flip ${$('camPanel').classList.contains('open') ? 'on' : ''}" data-adj="1" aria-label="Exposure and focus"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg></button>`;
@@ -1055,6 +1071,7 @@ $('zoomBar').addEventListener('click', async e => {
 // Pinch to zoom, like the Camera app.
 const touchDist = e => Math.hypot(e.touches[0].clientX - e.touches[1].clientX, e.touches[0].clientY - e.touches[1].clientY);
 P.addEventListener('touchstart', e => {
+  if (e.touches.length === 2 && isRecording()) { e.preventDefault(); toast('Set the zoom before you start recording'); return; }
   if (e.touches.length === 2 && camOn && zoomInfo && zoomInfo.mode === 'zoom') { pinch = { d: touchDist(e), z: curZoom() }; e.preventDefault(); }
 }, { passive: false });
 P.addEventListener('touchmove', e => {
@@ -1070,6 +1087,8 @@ function camCaps(){ const t = vTrack(stream); return t && t.getCapabilities ? t.
 function camSettings(){ const t = vTrack(stream); return t && t.getSettings ? t.getSettings() : {}; }
 async function applyCam(obj){
   const t = vTrack(stream); if (!t) return false;
+  // Reconfiguring the camera mid-take can freeze the recorded video on iPhone (the light is the safe exception).
+  if (isRecording() && !('torch' in obj && Object.keys(obj).length === 1)) { toast('Change camera settings before you start recording'); return false; }
   try { await t.applyConstraints({ advanced: [obj] }); return true; } catch (e) { return false; }
 }
 const range = r => r && typeof r.min === 'number' && r.max > r.min ? r : null;
@@ -1242,6 +1261,8 @@ async function startRecording(){
     // No timeslice: one clean, complete file (chunked MP4s from iOS can be unplayable).
     recorder.start();
     recState = 'recording'; recStart = Date.now();
+    startFrameMonitor(recorder);
+    refreshAudio(); // detach the meter from the camera mic for the take (unless Talk to scroll is on)
     $('recPill').classList.add('show'); $('pRec').classList.add('recording');
     $('recTime').textContent = '0:00';
     recTick = setInterval(() => { $('recTime').textContent = fmt((Date.now() - recStart) / 1000); }, 500);
@@ -1267,12 +1288,15 @@ async function finishRecording(from){
   try {
     clearInterval(recTick); $('recPill').classList.remove('show'); $('pRec').classList.remove('recording');
     setPlaying(false);
+    const fm = stopFrameMonitor();
     const type = baseType((recorder && recorder.mimeType) || recMime);
     const blob = new Blob(chunks, { type });
     chunks = []; recorder = null; recState = 'idle';
     if (!blob.size) { toast('Nothing was captured. Please try that take again.'); return; }
+    const dur = (Date.now() - recStart) / 1000;
     const take = { id: uid(), scriptId: current.id, title: current.title || 'Untitled script', created: Date.now(),
-      dur: (Date.now() - recStart) / 1000, type, size: blob.size, num: nextTakeNum(current.id), star: false, blob, saved: false };
+      dur, type, size: blob.size, num: nextTakeNum(current.id), star: false, blob, saved: false,
+      diag: fm ? { ...fm, avgMbps: +(blob.size * 8 / Math.max(dur, 0.1) / 1e6).toFixed(1) } : null };
     memTakes.set(take.id, take);
     showTake(take); // show right away; never wait on storage
     // Let the review screen settle before the heavy storage write.
@@ -1286,12 +1310,55 @@ $('pRec').onclick = () => {
   else if (recState === 'idle') startRecording();
 };
 
+/* Freeze detector: counts the camera frames that actually arrive during a take.
+   If the camera stalls, the review screen says so and the details show why. */
+let frameMon = null;
+function startFrameMonitor(rec){
+  const v = $('cam'), t = vTrack(stream), st = t && t.getSettings ? t.getSettings() : {};
+  frameMon = { start: performance.now(), last: performance.now(), frames: 0, maxGap: 0, freezes: 0, frozenMs: 0,
+    camera: (t && t.label) || '?', size: st.width ? `${st.width}×${st.height}` : '?', camFps: Math.round(st.frameRate || 0),
+    mime: (rec && rec.mimeType) || recMime || '?', askedMbps: +(videoBitrate() / 1e6).toFixed(1),
+    zoom: curZoom(), talk: talkOn, sound: S.audio, layout: S.layout, rvfc: !!v.requestVideoFrameCallback };
+  if (!v.requestVideoFrameCallback) return;
+  const mon = frameMon;
+  const tick = now => {
+    if (frameMon !== mon) return;
+    const gap = now - mon.last;
+    if (gap > 700) { mon.freezes++; mon.frozenMs += gap; }
+    mon.maxGap = Math.max(mon.maxGap, gap); mon.last = now; mon.frames++;
+    v.requestVideoFrameCallback(tick);
+  };
+  v.requestVideoFrameCallback(tick);
+}
+function stopFrameMonitor(){
+  const m = frameMon; frameMon = null; if (!m) return null;
+  const now = performance.now(), tail = now - m.last;
+  if (m.rvfc && tail > 700) { m.freezes++; m.frozenMs += tail; m.maxGap = Math.max(m.maxGap, tail); }
+  const secs = (now - m.start) / 1000;
+  return { ...m, fps: m.rvfc ? +(m.frames / Math.max(secs, 0.1)).toFixed(1) : null,
+    maxGap: Math.round(m.maxGap), frozenMs: Math.round(m.frozenMs) };
+}
+function diagText(t){
+  const d = t.diag || {}, ios = (navigator.userAgent.match(/OS (\d+)_(\d+)/) || []).slice(1).join('.') || '?';
+  return [
+    `iOS ${ios} · ${isIOS ? 'iPhone/iPad' : navigator.platform}`,
+    `Camera: ${d.camera || '?'} · ${d.size || '?'} · ${d.camFps || '?'} fps`,
+    `Recorder: ${d.mime || t.type} · asked ${d.askedMbps ?? '?'} Mbps · got ${d.avgMbps ?? '?'} Mbps`,
+    `Take: ${fmt(t.dur)} · ${(t.size / 1048576).toFixed(1)} MB`,
+    d.rvfc ? `Frames seen: ${d.frames} (${d.fps} fps) · longest pause ${d.maxGap} ms · freezes ${d.freezes} (${(d.frozenMs / 1000).toFixed(1)} s)` : 'Frames seen: not measurable on this browser',
+    `Zoom ${d.zoom ?? 1}× · Talk to scroll ${d.talk ? 'on' : 'off'} · Sound ${d.sound || '?'} · ${d.layout || ''}`
+  ].join('\n');
+}
 function renderClipStatus(){
   const t = shownTake; if (!t) return;
-  $('clipStatus').textContent = t.saved
+  const froze = t.diag && t.diag.rvfc && (t.diag.maxGap > 1500 || (t.diag.fps !== null && t.diag.fps < 5 && t.dur > 3));
+  $('clipStatus').textContent = (froze
+    ? `The camera stalled during this take (longest pause ${(t.diag.maxGap / 1000).toFixed(1)} s). Open Take details below and send me a screenshot. `
+    : '') + (t.saved
     ? 'Kept in Cue. Tap Save, then “Save Video” to put it in Photos.'
-    : 'Only held until you close Cue. Tap Save, then “Save Video” to keep it.';
-  $('clipStatus').classList.toggle('warn', !t.saved);
+    : 'Only held until you close Cue. Tap Save, then “Save Video” to keep it.');
+  $('clipStatus').classList.toggle('warn', !t.saved || !!froze);
+  $('clipDiag').textContent = diagText(t);
 }
 /* Review mode: while a take plays back, the camera and mic are released.
    On iPhone, live capture and video playback fight over audio, which freezes
