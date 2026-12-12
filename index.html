@@ -339,6 +339,8 @@ input,textarea{font:inherit;color:inherit}
     <div class="seg" id="sFps"><button data-v="30">30 fps</button><button data-v="60">60 fps</button></div></div>
   <div class="row"><label>Sound<small>Natural can freeze the picture on some iPhones</small></label>
     <div class="seg" id="sAudio"><button data-v="standard">Standard</button><button data-v="natural">Natural</button></div></div>
+  <div class="row"><label>Writer<small>How Safari writes the file</small></label>
+    <div class="seg" id="sRecMode"><button data-v="chunks">Chunks</button><button data-v="single">One file</button></div></div>
   <div class="row"><label>Bitrate<small>Auto lets Safari choose (most reliable)</small></label>
     <div class="seg" id="sBitrate"><button data-v="auto">Auto</button><button data-v="high">High</button></div></div>
   <div class="row"><label>Preview<small>Full frame shows exactly what's recorded</small></label>
@@ -387,7 +389,7 @@ const defaults = { layout:'strip', speed:3, fsFull:44, fsStrip:24, lines:3, stri
   align:'left', mirror:false, guide:true, countdown:true, autohide:true,
   facing:'user', grid:false, recTop:true, autostop:true,
   micMode:'talk', sens:6, hang:0.6,
-  res:'1080', fps:'30', audio:'standard', bitrate:'auto', fit:'contain', zoomBack:1, zoomFront:1, lens:'', ev:0 };
+  res:'1080', fps:'30', audio:'standard', bitrate:'auto', recMode:'chunks', fit:'contain', zoomBack:1, zoomFront:1, lens:'', ev:0 };
 const RES = { '720': [1280, 720], '1080': [1920, 1080] };
 // Safari's recorder can't keep up with 4K on iPhone: the picture stops ~15 s in while sound continues.
 const MAX_LONG = 1920;
@@ -411,6 +413,8 @@ if (saved.fs && !saved.fsFull) S.fsFull = saved.fs; // migrate v1
 // v10: "Natural" sound and forced bitrate were the default and can freeze recordings; reset to safe defaults once.
 if (!saved.v10) { S.audio = 'standard'; S.bitrate = 'auto'; S.v10 = true; store.set('cue.settings', S); }
 if (S.audio !== 'natural') S.audio = 'standard';
+// v12: a saved zoom re-applied at start was knocking the camera up to 4K; start everyone at 1x once.
+if (!saved.v12) { S.zoomFront = 1; S.zoomBack = 1; S.v12 = true; store.set('cue.settings', S); }
 if (!RES[S.res]) { S.res = '1080'; store.set('cue.settings', S); }
 delete S.fs;
 let scripts = store.get('cue.scripts', null);
@@ -630,7 +634,7 @@ function applySettings(){
   seg('sLayout', S.layout); seg('sAlign', S.align); seg('sFacing', S.facing); seg('sMic', S.micMode);
   seg('sRes', S.res); seg('sFps', S.fps); seg('sAudio', S.audio); seg('sFit', S.fit);
   P.classList.toggle('fit-contain', S.fit === 'contain');
-  seg('sBitrate', S.bitrate);
+  seg('sBitrate', S.bitrate); seg('sRecMode', S.recMode);
   $('sizeHint').textContent = videoBitrate() ? `About ${Math.round(videoBitrate() * 60 / 8 / 1048576)} MB per minute` : 'Bitrate chosen by Safari';
   [['tMirror','mirror'],['tGuide','guide'],['tCount','countdown'],['tHide','autohide'],['tGrid','grid'],['tRecTop','recTop'],['tAutoStop','autostop']]
     .forEach(([id, k]) => $(id).classList.toggle('on', !!S[k]));
@@ -963,6 +967,12 @@ function stopCam(){
    On those, zoom 1 = 0.5x, 2 = 1x, 6 = 3x (like the Camera app). */
 let cams = [], virtualOK = null, zoomInfo = null, zoomRaf = 0, pinch = null, pinchedAt = 0;
 
+// applyConstraints REPLACES all constraints, so every call must repeat the size cap,
+// or iOS drops back to its biggest format (4K) and the recording freezes.
+function sizeC(){
+  const [w, h] = RES[S.res] || RES['1080'], long = Math.max(w, h);
+  return { width: { ideal: w, max: long }, height: { ideal: h, max: long }, frameRate: { ideal: Number(S.fps) || 30 } };
+}
 async function openCamera(deviceId){
   const [w, h] = RES[S.res] || RES['1080'], fps = Number(S.fps) || 30;
   // max on BOTH sides (the phone may be portrait or landscape) so iOS never hands us 4K.
@@ -1044,7 +1054,7 @@ function setZoom(z, live, force){
   if (!zoomRaf) zoomRaf = requestAnimationFrame(() => {
     zoomRaf = 0;
     const t = vTrack(stream); if (!t || !zoomInfo) return;
-    t.applyConstraints({ advanced: [{ zoom: curZoom() / zoomInfo.mul }] }).catch(() => {});
+    t.applyConstraints({ ...sizeC(), advanced: [{ zoom: curZoom() / zoomInfo.mul }] }).catch(() => {});
   });
   renderZoomBar();
   if (!live) saveSettings();
@@ -1106,7 +1116,7 @@ async function applyCam(obj){
   const t = vTrack(stream); if (!t) return false;
   // Reconfiguring the camera mid-take can freeze the recorded video on iPhone (the light is the safe exception).
   if (isRecording() && !('torch' in obj && Object.keys(obj).length === 1)) { toast('Change camera settings before you start recording'); return false; }
-  try { await t.applyConstraints({ advanced: [obj] }); return true; } catch (e) { return false; }
+  try { await t.applyConstraints({ ...sizeC(), advanced: [obj] }); return true; } catch (e) { return false; }
 }
 const range = r => r && typeof r.min === 'number' && r.max > r.min ? r : null;
 function setupCamControls(){
@@ -1282,8 +1292,8 @@ async function startRecording(){
     await countdown();
     if (recState !== 'starting') return;
     if (!camLive()) { recState = 'idle'; toast('Camera stopped. Please try again.'); return; }
-    // No timeslice: one clean, complete file (chunked MP4s from iOS can be unplayable).
-    recorder.start();
+    // Chunks: Safari hands over the file every second instead of buffering the whole take.
+    if (S.recMode === 'single') recorder.start(); else recorder.start(1000);
     recState = 'recording'; recStart = Date.now();
     startFrameMonitor(recorder);
     refreshAudio(); // detach the meter from the camera mic for the take (unless Talk to scroll is on)
@@ -1323,6 +1333,7 @@ async function finishRecording(from){
       diag: fm ? { ...fm, avgMbps: +(blob.size * 8 / Math.max(dur, 0.1) / 1e6).toFixed(1) } : null };
     memTakes.set(take.id, take);
     showTake(take); // show right away; never wait on storage
+    analyzeTake(take);
     // Let the review screen settle before the heavy storage write.
     await new Promise(r => setTimeout(r, 600));
     take.saved = await persistTake(take);
@@ -1334,6 +1345,72 @@ $('pRec').onclick = () => {
   else if (recState === 'idle') startRecording();
 };
 
+/* File analyzer: reads the MP4 boxes and measures how long the video and sound tracks
+   really are, and whether the video timestamps jump. Tells us exactly how the file broke. */
+function parseMp4(buf){
+  const dv = new DataView(buf), tracks = {}, trex = {};
+  const str = p => String.fromCharCode(dv.getUint8(p), dv.getUint8(p + 1), dv.getUint8(p + 2), dv.getUint8(p + 3));
+  const T = id => tracks[id] || (tracks[id] = { id, type: '?', ts: 0, samples: 0, dur: 0, end: 0, frags: 0, maxJump: 0, jumpAt: 0 });
+  const u64 = p => dv.getUint32(p) * 4294967296 + dv.getUint32(p + 4);
+  const walk = (p, end, ctx) => {
+    while (p + 8 <= end) {
+      let size = dv.getUint32(p), h = 8; const type = str(p + 4);
+      if (size === 1) { size = u64(p + 8); h = 16; } else if (size === 0) size = end - p;
+      if (size < h || p + size > end) break;
+      const b = p + h, e = p + size;
+      switch (type) {
+        case 'moov': case 'mdia': case 'minf': case 'stbl': case 'mvex': case 'moof': walk(b, e, ctx); break;
+        case 'trak': { const c = {}; walk(b, e, c); const t = T(c.id); t.type = c.hdlr || t.type; t.ts = c.ts || t.ts;
+          if (c.sttsN) { t.samples += c.sttsN; t.dur += c.sttsD; t.end = t.dur; } break; }
+        case 'tkhd': ctx.id = dv.getUint32(b + (dv.getUint8(b) === 1 ? 20 : 12)); break;
+        case 'mdhd': ctx.ts = dv.getUint32(b + (dv.getUint8(b) === 1 ? 20 : 12)); break;
+        case 'hdlr': ctx.hdlr = str(b + 8); break;
+        case 'stts': { const n = dv.getUint32(b + 4); let N = 0, D = 0;
+          for (let i = 0; i < n; i++) { const c = dv.getUint32(b + 8 + i * 8); N += c; D += c * dv.getUint32(b + 12 + i * 8); }
+          ctx.sttsN = N; ctx.sttsD = D; break; }
+        case 'trex': trex[dv.getUint32(b + 4)] = dv.getUint32(b + 12); break;
+        case 'traf': { const c = { n: 0, d: 0 }; walk(b, e, c); const t = T(c.id); t.frags++;
+          const start = c.tfdt != null ? c.tfdt : t.end;
+          if (t.frags > 1 && start - t.end > t.maxJump) { t.maxJump = start - t.end; t.jumpAt = t.end; }
+          t.samples += c.n; t.dur += c.d; t.end = start + c.d; break; }
+        case 'tfhd': { const f = dv.getUint32(b) & 0xffffff; ctx.id = dv.getUint32(b + 4); let q = b + 8;
+          if (f & 1) q += 8; if (f & 2) q += 4; if (f & 8) ctx.defDur = dv.getUint32(q); break; }
+        case 'tfdt': ctx.tfdt = dv.getUint8(b) === 1 ? u64(b + 4) : dv.getUint32(b + 4); break;
+        case 'trun': { const f = dv.getUint32(b) & 0xffffff, n = dv.getUint32(b + 4); let q = b + 8, d = 0;
+          if (f & 1) q += 4; if (f & 4) q += 4;
+          const def = ctx.defDur != null ? ctx.defDur : (trex[ctx.id] || 0);
+          for (let i = 0; i < n && q <= e; i++) {
+            if (f & 0x100) { d += dv.getUint32(q); q += 4; } else d += def;
+            if (f & 0x200) q += 4; if (f & 0x400) q += 4; if (f & 0x800) q += 4;
+          }
+          ctx.n += n; ctx.d += d; break; }
+      }
+      p += size;
+    }
+  };
+  walk(0, buf.byteLength, {});
+  const out = {};
+  for (const t of Object.values(tracks)) {
+    const k = t.type === 'vide' ? 'video' : t.type === 'soun' ? 'audio' : null; if (!k || !t.ts) continue;
+    out[k] = { samples: t.samples, len: +(t.end / t.ts).toFixed(2), frags: t.frags,
+      jump: +(t.maxJump / t.ts).toFixed(2), jumpAt: +(t.jumpAt / t.ts).toFixed(2) };
+  }
+  return out;
+}
+async function analyzeTake(take){
+  try {
+    if (!/mp4/.test(take.type) || !take.blob || take.size > 300 * 1048576) return;
+    take.fileInfo = parseMp4(await take.blob.arrayBuffer());
+  } catch (e) { take.fileInfo = { error: String(e && e.message || e) }; }
+  if (shownTake === take) renderClipStatus();
+}
+function fileInfoText(t){
+  const f = t.fileInfo; if (!f) return 'File: not analysed';
+  if (f.error) return 'File: could not read (' + f.error + ')';
+  const line = (n, x) => x ? `${n}: ${x.samples} ${n === 'Video' ? 'frames' : 'packets'} · ${x.len}s · ${x.frags} frags${x.jump > 0.3 ? ` · JUMP ${x.jump}s at ${x.jumpAt}s` : ''}` : `${n}: missing`;
+  return line('Video', f.video) + '\n' + line('Sound', f.audio);
+}
+
 /* Freeze detector: counts the camera frames that actually arrive during a take.
    If the camera stalls, the review screen says so and the details show why. */
 let frameMon = null;
@@ -1342,7 +1419,7 @@ function startFrameMonitor(rec){
   frameMon = { start: performance.now(), last: performance.now(), frames: 0, maxGap: 0, freezes: 0, frozenMs: 0,
     camera: (t && t.label) || '?', size: st.width ? `${st.width}×${st.height}` : '?', camFps: Math.round(st.frameRate || 0),
     mime: (rec && rec.mimeType) || recMime || '?', askedMbps: videoBitrate() ? +(videoBitrate() / 1e6).toFixed(1) : 'auto',
-    zoom: curZoom(), talk: talkOn, sound: S.audio, layout: S.layout, rvfc: !!v.requestVideoFrameCallback };
+    zoom: curZoom(), mode: S.recMode === 'single' ? 'one file' : 'chunks', talk: talkOn, sound: S.audio, layout: S.layout, rvfc: !!v.requestVideoFrameCallback };
   if (!v.requestVideoFrameCallback) return;
   const mon = frameMon;
   const tick = now => {
@@ -1365,12 +1442,13 @@ function stopFrameMonitor(){
 function diagText(t){
   const d = t.diag || {}, ios = (navigator.userAgent.match(/OS (\d+)_(\d+)/) || []).slice(1).join('.') || '?';
   return [
-    `iOS ${ios} · ${isIOS ? 'iPhone/iPad' : navigator.platform}`,
+    `Cue v12 · iOS ${ios} · ${isIOS ? 'iPhone/iPad' : navigator.platform}`,
     `Camera: ${d.camera || '?'} · ${d.size || '?'} · ${d.camFps || '?'} fps`,
     `Recorder: ${d.mime || t.type} · asked ${d.askedMbps === 'auto' ? 'auto' : (d.askedMbps ?? '?') + ' Mbps'} · got ${d.avgMbps ?? '?'} Mbps`,
     t.playCheck ? (t.playCheck.frozeAt != null ? `Playback check: FILE PICTURE STOPS at ${fmt(t.playCheck.frozeAt)} (sound continues)` : 'Playback check: picture plays to the end ✓')
       : 'Playback check: play the take to the end to run it',
-    `Take: ${fmt(t.dur)} · ${(t.size / 1048576).toFixed(1)} MB`,
+    `Take: ${fmt(t.dur)} · ${(t.size / 1048576).toFixed(1)} MB · ${d.mode || ''}`,
+    fileInfoText(t),
     d.rvfc ? `Frames seen: ${d.frames} (${d.fps} fps) · longest pause ${d.maxGap} ms · freezes ${d.freezes} (${(d.frozenMs / 1000).toFixed(1)} s)` : 'Frames seen: not measurable on this browser',
     `Zoom ${d.zoom ?? 1}× · Talk to scroll ${d.talk ? 'on' : 'off'} · Sound ${d.sound || '?'} · ${d.layout || ''}`
   ].join('\n');
@@ -1527,7 +1605,7 @@ bindSeg('sMic', 'micMode', () => { if (voiceOn || talkOn) { stopMic(); setPlayin
 // Camera settings: restart the camera so the new mode takes effect right away.
 const restartCam = async () => { if (camOn) await startCam(); };
 restartCam.camera = true;
-['sFacing:facing', 'sRes:res', 'sFps:fps', 'sAudio:audio', 'sBitrate:bitrate'].forEach(p => { const [id, key] = p.split(':'); bindSeg(id, key, restartCam); });
+['sFacing:facing', 'sRes:res', 'sFps:fps', 'sAudio:audio', 'sBitrate:bitrate', 'sRecMode:recMode'].forEach(p => { const [id, key] = p.split(':'); bindSeg(id, key, restartCam); });
 [['tMirror','mirror'],['tGuide','guide'],['tCount','countdown'],['tHide','autohide'],['tGrid','grid'],['tRecTop','recTop'],['tAutoStop','autostop']]
   .forEach(([id, key]) => { $(id).onclick = () => { S[key] = !S[key]; changed(); }; });
 
