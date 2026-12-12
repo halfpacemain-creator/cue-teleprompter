@@ -337,8 +337,10 @@ input,textarea{font:inherit;color:inherit}
     <div class="seg" id="sRes"><button data-v="720">720p</button><button data-v="1080">1080p</button><button data-v="2160">4K</button></div></div>
   <div class="row"><label>Frame rate</label>
     <div class="seg" id="sFps"><button data-v="30">30 fps</button><button data-v="60">60 fps</button></div></div>
-  <div class="row"><label>Sound<small>Natural = like the Camera app</small></label>
-    <div class="seg" id="sAudio"><button data-v="natural">Natural</button><button data-v="voice">Noise cut</button></div></div>
+  <div class="row"><label>Sound<small>Natural can freeze the picture on some iPhones</small></label>
+    <div class="seg" id="sAudio"><button data-v="standard">Standard</button><button data-v="natural">Natural</button></div></div>
+  <div class="row"><label>Bitrate<small>Auto lets Safari choose (most reliable)</small></label>
+    <div class="seg" id="sBitrate"><button data-v="auto">Auto</button><button data-v="high">High</button></div></div>
   <div class="row"><label>Preview<small>Full frame shows exactly what's recorded</small></label>
     <div class="seg" id="sFit"><button data-v="contain">Full</button><button data-v="cover">Fill</button></div></div>
   <div class="row"><label>Camera is giving</label><span class="cam-info" id="camInfo">Camera off</span></div>
@@ -385,19 +387,28 @@ const defaults = { layout:'strip', speed:3, fsFull:44, fsStrip:24, lines:3, stri
   align:'left', mirror:false, guide:true, countdown:true, autohide:true,
   facing:'user', grid:false, recTop:true, autostop:true,
   micMode:'talk', sens:6, hang:0.6,
-  res:'1080', fps:'30', audio:'natural', fit:'contain', zoomBack:1, zoomFront:1, lens:'', ev:0 };
+  res:'1080', fps:'30', audio:'standard', bitrate:'auto', fit:'contain', zoomBack:1, zoomFront:1, lens:'', ev:0 };
 const RES = { '720': [1280, 720], '1080': [1920, 1080], '2160': [3840, 2160] };
 // Video bitrate per resolution (bits/s). High enough to look sharp, low enough that long takes fit in phone memory.
 // Sharp but within what the iPhone's hardware encoder sustains comfortably.
-function videoBitrate(){ const b = { '720': 5e6, '1080': 8e6, '2160': 25e6 }[S.res] || 8e6; return S.fps === '60' ? b * 1.4 : b; }
+// "auto" = let Safari pick (its default). Forcing a bitrate is only done when the user asks for High.
+function videoBitrate(){
+  if (S.bitrate !== 'high') return null;
+  const b = { '720': 6e6, '1080': 10e6, '2160': 25e6 }[S.res] || 10e6; return S.fps === '60' ? b * 1.4 : b;
+}
 function audioConstraints(){
-  return S.audio === 'voice'
-    ? { echoCancellation: true, noiseSuppression: true, autoGainControl: true }
-    : { echoCancellation: false, noiseSuppression: false, autoGainControl: false };
+  // Standard = Safari's own default mic path. Turning echo cancellation off makes iOS
+  // record audio on a separate clock, which can stop the video track a few seconds in.
+  return S.audio === 'natural'
+    ? { echoCancellation: false, noiseSuppression: false, autoGainControl: false }
+    : true;
 }
 const saved = store.get('cue.settings', {});
 let S = Object.assign({}, defaults, saved);
 if (saved.fs && !saved.fsFull) S.fsFull = saved.fs; // migrate v1
+// v10: "Natural" sound and forced bitrate were the default and can freeze recordings; reset to safe defaults once.
+if (!saved.v10) { S.audio = 'standard'; S.bitrate = 'auto'; S.v10 = true; store.set('cue.settings', S); }
+if (S.audio !== 'natural') S.audio = 'standard';
 delete S.fs;
 let scripts = store.get('cue.scripts', null);
 if (!scripts) {
@@ -616,7 +627,8 @@ function applySettings(){
   seg('sLayout', S.layout); seg('sAlign', S.align); seg('sFacing', S.facing); seg('sMic', S.micMode);
   seg('sRes', S.res); seg('sFps', S.fps); seg('sAudio', S.audio); seg('sFit', S.fit);
   P.classList.toggle('fit-contain', S.fit === 'contain');
-  $('sizeHint').textContent = `About ${Math.round(videoBitrate() * 60 / 8 / 1048576)} MB per minute`;
+  seg('sBitrate', S.bitrate);
+  $('sizeHint').textContent = videoBitrate() ? `About ${Math.round(videoBitrate() * 60 / 8 / 1048576)} MB per minute` : 'Bitrate chosen by Safari';
   [['tMirror','mirror'],['tGuide','guide'],['tCount','countdown'],['tHide','autohide'],['tGrid','grid'],['tRecTop','recTop'],['tAutoStop','autostop']]
     .forEach(([id, k]) => $(id).classList.toggle('on', !!S[k]));
 }
@@ -1223,7 +1235,7 @@ function makeRecorder(s){
   const cands = ['video/mp4', 'video/mp4;codecs=avc1', 'video/webm;codecs=vp9,opus', 'video/webm;codecs=vp8,opus', 'video/webm', ''];
   for (const m of cands) {
     if (m && !MediaRecorder.isTypeSupported(m)) continue;
-    const q = { videoBitsPerSecond: videoBitrate(), audioBitsPerSecond: 192000 };
+    const q = videoBitrate() ? { videoBitsPerSecond: videoBitrate(), audioBitsPerSecond: 192000 } : {};
     for (const opts of [m ? { mimeType: m, ...q } : q, m ? { mimeType: m } : undefined]) {
       try { const r = new MediaRecorder(s, opts); recMime = m; return r; } catch (e) {}
     }
@@ -1317,7 +1329,7 @@ function startFrameMonitor(rec){
   const v = $('cam'), t = vTrack(stream), st = t && t.getSettings ? t.getSettings() : {};
   frameMon = { start: performance.now(), last: performance.now(), frames: 0, maxGap: 0, freezes: 0, frozenMs: 0,
     camera: (t && t.label) || '?', size: st.width ? `${st.width}×${st.height}` : '?', camFps: Math.round(st.frameRate || 0),
-    mime: (rec && rec.mimeType) || recMime || '?', askedMbps: +(videoBitrate() / 1e6).toFixed(1),
+    mime: (rec && rec.mimeType) || recMime || '?', askedMbps: videoBitrate() ? +(videoBitrate() / 1e6).toFixed(1) : 'auto',
     zoom: curZoom(), talk: talkOn, sound: S.audio, layout: S.layout, rvfc: !!v.requestVideoFrameCallback };
   if (!v.requestVideoFrameCallback) return;
   const mon = frameMon;
@@ -1343,18 +1355,47 @@ function diagText(t){
   return [
     `iOS ${ios} · ${isIOS ? 'iPhone/iPad' : navigator.platform}`,
     `Camera: ${d.camera || '?'} · ${d.size || '?'} · ${d.camFps || '?'} fps`,
-    `Recorder: ${d.mime || t.type} · asked ${d.askedMbps ?? '?'} Mbps · got ${d.avgMbps ?? '?'} Mbps`,
+    `Recorder: ${d.mime || t.type} · asked ${d.askedMbps === 'auto' ? 'auto' : (d.askedMbps ?? '?') + ' Mbps'} · got ${d.avgMbps ?? '?'} Mbps`,
+    t.playCheck ? (t.playCheck.frozeAt != null ? `Playback check: FILE PICTURE STOPS at ${fmt(t.playCheck.frozeAt)} (sound continues)` : 'Playback check: picture plays to the end ✓')
+      : 'Playback check: play the take to the end to run it',
     `Take: ${fmt(t.dur)} · ${(t.size / 1048576).toFixed(1)} MB`,
     d.rvfc ? `Frames seen: ${d.frames} (${d.fps} fps) · longest pause ${d.maxGap} ms · freezes ${d.freezes} (${(d.frozenMs / 1000).toFixed(1)} s)` : 'Frames seen: not measurable on this browser',
     `Zoom ${d.zoom ?? 1}× · Talk to scroll ${d.talk ? 'on' : 'off'} · Sound ${d.sound || '?'} · ${d.layout || ''}`
   ].join('\n');
 }
+/* Playback check: while a take plays in the review screen, watch whether new picture frames
+   keep arriving. If the clock moves on but the picture doesn't, the FILE itself is frozen. */
+let pbMon = null;
+(() => {
+  const cv = $('clipVideo');
+  cv.addEventListener('play', () => {
+    if (!cv.requestVideoFrameCallback || !shownTake) return;
+    const mon = pbMon = { take: shownTake, last: cv.currentTime };
+    const tick = (now, md) => { if (pbMon !== mon) return; mon.last = md && md.mediaTime != null ? md.mediaTime : cv.currentTime; cv.requestVideoFrameCallback(tick); };
+    cv.requestVideoFrameCallback(tick);
+  });
+  cv.addEventListener('seeked', () => { if (pbMon) pbMon.last = cv.currentTime; });
+  cv.addEventListener('timeupdate', () => {
+    const m = pbMon; if (!m || cv.paused || cv.seeking || m.take !== shownTake) return;
+    if (cv.currentTime - m.last > 1.5 && !(m.take.playCheck && m.take.playCheck.frozeAt != null)) {
+      m.take.playCheck = { frozeAt: m.last }; renderClipStatus();
+    }
+  });
+  cv.addEventListener('ended', () => {
+    const m = pbMon; pbMon = null;
+    if (m && m.take === shownTake && !(m.take.playCheck && m.take.playCheck.frozeAt != null)) { m.take.playCheck = { ok: true }; renderClipStatus(); }
+  });
+})();
 function renderClipStatus(){
   const t = shownTake; if (!t) return;
-  const froze = t.diag && t.diag.rvfc && (t.diag.maxGap > 1500 || (t.diag.fps !== null && t.diag.fps < 5 && t.dur > 3));
-  $('clipStatus').textContent = (froze
+  const camFroze = t.diag && t.diag.rvfc && (t.diag.maxGap > 1500 || (t.diag.fps !== null && t.diag.fps < 5 && t.dur > 3));
+  const fileFroze = t.playCheck && t.playCheck.frozeAt != null;
+  const froze = camFroze || fileFroze;
+  $('clipStatus').textContent = (fileFroze
+    ? `Playback check: the picture in this file stops at ${fmt(t.playCheck.frozeAt)} while the sound continues. Open Take details and send me a screenshot. `
+    : camFroze
     ? `The camera stalled during this take (longest pause ${(t.diag.maxGap / 1000).toFixed(1)} s). Open Take details below and send me a screenshot. `
-    : '') + (t.saved
+    : t.playCheck && t.playCheck.ok ? 'Playback check passed: the picture plays to the end. ' : '') + (t.saved
     ? 'Kept in Cue. Tap Save, then “Save Video” to put it in Photos.'
     : 'Only held until you close Cue. Tap Save, then “Save Video” to keep it.');
   $('clipStatus').classList.toggle('warn', !t.saved || !!froze);
@@ -1474,7 +1515,7 @@ bindSeg('sMic', 'micMode', () => { if (voiceOn || talkOn) { stopMic(); setPlayin
 // Camera settings: restart the camera so the new mode takes effect right away.
 const restartCam = async () => { if (camOn) await startCam(); };
 restartCam.camera = true;
-['sFacing:facing', 'sRes:res', 'sFps:fps', 'sAudio:audio'].forEach(p => { const [id, key] = p.split(':'); bindSeg(id, key, restartCam); });
+['sFacing:facing', 'sRes:res', 'sFps:fps', 'sAudio:audio', 'sBitrate:bitrate'].forEach(p => { const [id, key] = p.split(':'); bindSeg(id, key, restartCam); });
 [['tMirror','mirror'],['tGuide','guide'],['tCount','countdown'],['tHide','autohide'],['tGrid','grid'],['tRecTop','recTop'],['tAutoStop','autostop']]
   .forEach(([id, key]) => { $(id).onclick = () => { S[key] = !S[key]; changed(); }; });
 
