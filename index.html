@@ -334,7 +334,7 @@ input,textarea{font:inherit;color:inherit}
   <div class="row"><label>Camera</label>
     <div class="seg" id="sFacing"><button data-v="user">Front</button><button data-v="environment">Back</button></div></div>
   <div class="row"><label>Resolution<small id="sizeHint"></small></label>
-    <div class="seg" id="sRes"><button data-v="720">720p</button><button data-v="1080">1080p</button><button data-v="2160">4K</button></div></div>
+    <div class="seg" id="sRes"><button data-v="720">720p</button><button data-v="1080">1080p</button></div></div>
   <div class="row"><label>Frame rate</label>
     <div class="seg" id="sFps"><button data-v="30">30 fps</button><button data-v="60">60 fps</button></div></div>
   <div class="row"><label>Sound<small>Natural can freeze the picture on some iPhones</small></label>
@@ -388,13 +388,15 @@ const defaults = { layout:'strip', speed:3, fsFull:44, fsStrip:24, lines:3, stri
   facing:'user', grid:false, recTop:true, autostop:true,
   micMode:'talk', sens:6, hang:0.6,
   res:'1080', fps:'30', audio:'standard', bitrate:'auto', fit:'contain', zoomBack:1, zoomFront:1, lens:'', ev:0 };
-const RES = { '720': [1280, 720], '1080': [1920, 1080], '2160': [3840, 2160] };
+const RES = { '720': [1280, 720], '1080': [1920, 1080] };
+// Safari's recorder can't keep up with 4K on iPhone: the picture stops ~15 s in while sound continues.
+const MAX_LONG = 1920;
 // Video bitrate per resolution (bits/s). High enough to look sharp, low enough that long takes fit in phone memory.
 // Sharp but within what the iPhone's hardware encoder sustains comfortably.
 // "auto" = let Safari pick (its default). Forcing a bitrate is only done when the user asks for High.
 function videoBitrate(){
   if (S.bitrate !== 'high') return null;
-  const b = { '720': 6e6, '1080': 10e6, '2160': 25e6 }[S.res] || 10e6; return S.fps === '60' ? b * 1.4 : b;
+  const b = { '720': 6e6, '1080': 10e6 }[S.res] || 10e6; return S.fps === '60' ? b * 1.4 : b;
 }
 function audioConstraints(){
   // Standard = Safari's own default mic path. Turning echo cancellation off makes iOS
@@ -409,6 +411,7 @@ if (saved.fs && !saved.fsFull) S.fsFull = saved.fs; // migrate v1
 // v10: "Natural" sound and forced bitrate were the default and can freeze recordings; reset to safe defaults once.
 if (!saved.v10) { S.audio = 'standard'; S.bitrate = 'auto'; S.v10 = true; store.set('cue.settings', S); }
 if (S.audio !== 'natural') S.audio = 'standard';
+if (!RES[S.res]) { S.res = '1080'; store.set('cue.settings', S); }
 delete S.fs;
 let scripts = store.get('cue.scripts', null);
 if (!scripts) {
@@ -962,14 +965,16 @@ let cams = [], virtualOK = null, zoomInfo = null, zoomRaf = 0, pinch = null, pin
 
 async function openCamera(deviceId){
   const [w, h] = RES[S.res] || RES['1080'], fps = Number(S.fps) || 30;
-  const video = { width: { ideal: w }, height: { ideal: h }, frameRate: { ideal: fps } };
-  if (deviceId) video.deviceId = { exact: deviceId }; else video.facingMode = S.facing;
+  // max on BOTH sides (the phone may be portrait or landscape) so iOS never hands us 4K.
+  const long = Math.max(w, h);
+  const where = deviceId ? { deviceId: { exact: deviceId } } : { facingMode: S.facing };
+  const video = { ...where, width: { ideal: w, max: long }, height: { ideal: h, max: long }, frameRate: { ideal: fps } };
   try { return await navigator.mediaDevices.getUserMedia({ video, audio: audioConstraints() }); }
   catch (e) {
     if (e && e.name === 'NotAllowedError') throw e;
-    // Some cameras reject the request outright; fall back to the camera's default mode.
-    const v = deviceId ? { deviceId: { exact: deviceId } } : { facingMode: S.facing };
-    return await navigator.mediaDevices.getUserMedia({ video: v, audio: true });
+    // Some cameras reject the exact request; keep only the size cap.
+    try { return await navigator.mediaDevices.getUserMedia({ video: { ...where, width: { max: MAX_LONG }, height: { max: MAX_LONG } }, audio: true }); }
+    catch (e2) { if (e2 && e2.name === 'NotAllowedError') throw e2; return await navigator.mediaDevices.getUserMedia({ video: where, audio: true }); }
   }
 }
 function stopStream(s){ try { s && s.getTracks().forEach(t => t.stop()); } catch (_) {} }
@@ -1250,6 +1255,13 @@ async function startRecording(){
   if (reviewing) { hideSheets(); await endReview(); }
   try {
     if (!camLive() && !(await startCam())) { recState = 'idle'; return; }
+    // Never record above 1080p: reopen the camera if iOS gave us a bigger picture.
+    { const st = (vTrack(stream) && vTrack(stream).getSettings && vTrack(stream).getSettings()) || {};
+      if (Math.max(st.width || 0, st.height || 0) > MAX_LONG) {
+        S.res = '1080'; saveSettings(); await startCam();
+        const s2 = (vTrack(stream) && vTrack(stream).getSettings()) || {};
+        if (Math.max(s2.width || 0, s2.height || 0) > MAX_LONG) toast('This camera only gives 4K here; the take may freeze. Try the other camera.');
+      } }
     // Speech recognition and video recording fight over the mic on iPhone, so use level-based Talk to scroll instead.
     if (voiceOn) {
       stopFollow(); talkOn = true; await refreshAudio(); $('pVoice').classList.add('on');
