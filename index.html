@@ -356,7 +356,7 @@ input,textarea{font:inherit;color:inherit}
 <div class="sheet" id="clipSheet">
   <div class="grab"></div>
   <div class="sheet-head"><h2 id="clipTitle">Your take</h2><span class="stats" id="clipInfo"></span></div>
-  <video id="clipVideo" playsinline controls></video>
+  <video id="clipVideo" playsinline controls preload="metadata"></video>
   <p class="clip-status" id="clipStatus"></p>
   <div class="btnrow">
     <button class="ghost danger" id="clipDelete">Delete</button>
@@ -449,7 +449,10 @@ function recordFor(take, data){
 async function persistTake(take){
   try { await tx('readwrite', st => st.put(recordFor(take))); return true; } catch (e) {}
   // Some iOS versions refuse Blobs in IndexedDB; store raw bytes instead.
-  try { const buf = await take.blob.arrayBuffer(); await tx('readwrite', st => st.put(recordFor(take, buf))); return true; } catch (e) {}
+  // Copying a big video into memory can crash Safari, so only do this for smaller takes.
+  if (take.blob.size < 150 * 1048576) {
+    try { const buf = await take.blob.arrayBuffer(); await tx('readwrite', st => st.put(recordFor(take, buf))); return true; } catch (e) {}
+  }
   return false;
 }
 async function delTake(id){ memTakes.delete(id); try { await tx('readwrite', st => st.delete(id)); } catch (e) {} }
@@ -719,7 +722,8 @@ $('pBack').onclick = () => {
 
 async function closePrompter(){
   if (isRecording()) { toast('Stop recording first'); return; }
-  closeSheets(); setPlaying(false); stopMic(); stopCam(); releaseWake();
+  hideSheets(); if (reviewing) { freeClipVideo(); reviewing = false; }
+  setPlaying(false); stopMic(); stopCam(); releaseWake();
   renderList(); show('home');
 }
 
@@ -819,7 +823,7 @@ async function refreshAudio(){
   let src = null;
   if (camOn && stream && stream.getAudioTracks().length) src = stream;
   if (src && micStream) { micStream.getTracks().forEach(t => t.stop()); micStream = null; }
-  if (!src && talkOn) {
+  if (!src && talkOn && !reviewing) {
     if (!micStream) {
       try { micStream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } }); }
       catch (e) { micStream = null; }
@@ -857,7 +861,8 @@ function updateMeter(t){
 /* ---------------- Camera + recording ---------------- */
 let recorder = null, recMime = '', chunks = [], recStart = 0, recTick = null, shownTake = null, clipUrl = null;
 
-function camLive(){ return !!stream && stream.getVideoTracks().some(t => t.readyState === 'live'); }
+// "Live" means actually delivering frames: not ended and not frozen by the system.
+function camLive(){ return !!stream && stream.getVideoTracks().some(t => t.readyState === 'live' && !t.muted); }
 
 // Show what the camera actually delivers (phones may give less than asked).
 function showCamInfo(announce){
@@ -874,7 +879,10 @@ function showCamInfo(announce){
   if (announce && low) toast(`This camera gives ${label}${fps ? ' at ' + fps + ' fps' : ''}, the best it allows here.`);
 }
 
-async function startCam(){
+// Only one camera start at a time; overlapping starts fight over the camera and freeze it.
+let camStartP = null;
+function startCam(){ return camStartP || (camStartP = startCamInner().finally(() => { camStartP = null; })); }
+async function startCamInner(){
   try {
     if (stream) { stream.getTracks().forEach(t => t.stop()); stream = null; }
     if (micStream) { micStream.getTracks().forEach(t => t.stop()); micStream = null; }
@@ -888,6 +896,20 @@ async function startCam(){
     showCamInfo(true);
     // iOS ends camera tracks when the app is interrupted (call, Control Centre, backgrounding).
     stream.getTracks().forEach(t => t.addEventListener('ended', () => { if (stream === mine) onCamInterrupted(); }));
+    // iOS can also silently freeze ("mute") the camera, e.g. when other audio/video plays. Recover from that.
+    const vt = vTrack(stream);
+    if (vt) {
+      let muteTimer = 0;
+      vt.addEventListener('mute', () => {
+        clearTimeout(muteTimer);
+        muteTimer = setTimeout(() => {
+          if (stream !== mine || !vt.muted || document.visibilityState !== 'visible') return;
+          if (recState === 'recording') { stopRecording(); toast('iPhone paused the camera. Your take up to here is kept.'); }
+          else if (recState === 'idle' && !reviewing) startCam();
+        }, 1500);
+      });
+      vt.addEventListener('unmute', () => clearTimeout(muteTimer));
+    }
     $('cam').srcObject = stream; await $('cam').play().catch(() => {});
     camOn = true; P.classList.add('cam-on'); $('pCam').classList.add('on');
     renderZoomBar();
@@ -1194,6 +1216,7 @@ async function startRecording(){
   if (recState !== 'idle') return;
   if (!window.MediaRecorder) { toast('Recording needs iOS 14.3 or newer'); return; }
   recState = 'starting';
+  if (reviewing) { hideSheets(); await endReview(); }
   try {
     if (!camLive() && !(await startCam())) { recState = 'idle'; return; }
     // Speech recognition and video recording fight over the mic on iPhone, so use level-based Talk to scroll instead.
@@ -1201,7 +1224,7 @@ async function startRecording(){
       stopFollow(); talkOn = true; await refreshAudio(); $('pVoice').classList.add('on');
       toast('Switched to Talk to scroll for recording');
     }
-    closeSheets(); setPlaying(false);
+    hideSheets(); setPlaying(false);
     if (S.recTop || atEnd()) toTop();
     recorder = makeRecorder(stream);
     if (!recorder) { recState = 'idle'; toast('This phone could not start a recording'); return; }
@@ -1252,6 +1275,8 @@ async function finishRecording(from){
       dur: (Date.now() - recStart) / 1000, type, size: blob.size, num: nextTakeNum(current.id), star: false, blob, saved: false };
     memTakes.set(take.id, take);
     showTake(take); // show right away; never wait on storage
+    // Let the review screen settle before the heavy storage write.
+    await new Promise(r => setTimeout(r, 600));
     take.saved = await persistTake(take);
     if (shownTake === take) renderClipStatus();
   } finally { finishing = false; recState = 'idle'; }
@@ -1268,15 +1293,38 @@ function renderClipStatus(){
     : 'Only held until you close Cue. Tap Save, then “Save Video” to keep it.';
   $('clipStatus').classList.toggle('warn', !t.saved);
 }
+/* Review mode: while a take plays back, the camera and mic are released.
+   On iPhone, live capture and video playback fight over audio, which freezes
+   the camera or the playback. The camera comes back when the review closes. */
+let reviewing = false, camWasOn = false;
+function enterReview(){
+  if (reviewing) return;
+  reviewing = true; camWasOn = camOn;
+  if (camOn) stopCam(); else refreshAudio();
+}
+function freeClipVideo(){
+  const v = $('clipVideo');
+  try { v.pause(); } catch (_) {}
+  v.removeAttribute('src'); try { v.load(); } catch (_) {}
+  if (clipUrl) { URL.revokeObjectURL(clipUrl); clipUrl = null; }
+}
+async function endReview(){
+  if (!reviewing) return;
+  freeClipVideo();
+  reviewing = false;
+  if (camWasOn) await startCam(); else await refreshAudio();
+  try { actx && actx.state !== 'running' && await actx.resume(); } catch (_) {}
+}
 function showTake(take){
+  enterReview();
   shownTake = take;
-  if (clipUrl) URL.revokeObjectURL(clipUrl);
+  freeClipVideo();
   clipUrl = URL.createObjectURL(take.blob);
-  $('clipVideo').src = clipUrl;
+  const v = $('clipVideo'); v.src = clipUrl; try { v.load(); } catch (_) {}
   $('clipTitle').textContent = `Take ${take.num}`;
   $('clipInfo').textContent = `${fmt(take.dur)} · ${(take.size / 1048576).toFixed(1)} MB`;
   renderClipStatus();
-  closeSheets(); openSheet('clipSheet');
+  hideSheets(); openSheet('clipSheet');
 }
 $('clipSave').onclick = async () => {
   const take = shownTake; if (!take) return;
@@ -1299,9 +1347,9 @@ $('clipSave').onclick = async () => {
 $('clipDelete').onclick = async () => {
   if (!shownTake || !confirm(`Delete take ${shownTake.num}? This can't be undone.`)) return;
   await delTake(shownTake.id);
-  shownTake = null; $('clipVideo').removeAttribute('src'); closeSheets(); toast('Take deleted');
+  shownTake = null; closeSheets(); toast('Take deleted');
 };
-$('clipRetake').onclick = () => { closeSheets(); startRecording(); };
+$('clipRetake').onclick = async () => { hideSheets(); await endReview(); startRecording(); };
 
 async function openTakes(){
   const takes = (await allTakes()).filter(x => x.scriptId === current.id).sort((a, b) => b.created - a.created);
@@ -1329,7 +1377,9 @@ $('takesList').addEventListener('click', async e => {
 
 /* ---------------- Sheets & settings ---------------- */
 function openSheet(id){ $('sheetBg').classList.add('show'); $(id).classList.add('show'); showUI(); }
-function closeSheets(){ $('sheetBg').classList.remove('show'); document.querySelectorAll('.sheet').forEach(s => s.classList.remove('show')); $('clipVideo').pause(); }
+function hideSheets(){ $('sheetBg').classList.remove('show'); document.querySelectorAll('.sheet').forEach(s => s.classList.remove('show')); try { $('clipVideo').pause(); } catch (_) {} }
+// Closing any sheet ends a take review (and brings the camera back).
+function closeSheets(){ hideSheets(); if (reviewing) endReview(); }
 $('sheetBg').onclick = closeSheets;
 $('pMenu').onclick = () => { if (!isRecording()) setPlaying(false); openSheet('setSheet'); };
 $('exitBtn').onclick = closePrompter;
