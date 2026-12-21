@@ -153,6 +153,7 @@ input,textarea{font:inherit;color:inherit}
 .cp-row .toggle{margin-left:auto}
 .cp-note{color:var(--muted);font-size:13px;padding:8px 0;line-height:1.4}
 .cp-foot{display:flex;justify-content:space-between;align-items:center;padding:8px 0}
+.cp-pro,#cpPro{display:block;width:100%;margin:6px 0 4px;background:var(--accent,#f5a623);color:#111;font-weight:700}
 #focusBox{position:absolute;width:76px;height:76px;margin:-38px 0 0 -38px;border:1.5px solid var(--accent);border-radius:4px;
   pointer-events:none;opacity:0;transform:scale(1.4);transition:opacity .2s,transform .25s}
 #focusBox.show{opacity:1;transform:scale(1)}
@@ -1130,6 +1131,7 @@ function setupCamControls(){
     focusDist: has('focusMode', 'manual') ? range(c.focusDistance) : null,
     focusLock: has('focusMode', 'manual') || (has('focusMode', 'single-shot') && has('focusMode', 'continuous')),
     wb: has('whiteBalanceMode', 'manual') && has('whiteBalanceMode', 'continuous'),
+    temp: has('whiteBalanceMode', 'manual') ? range(c.colorTemperature) : null,
     torch: c.torch === true || (Array.isArray(c.torch) && c.torch.includes(true)),
     poi: !!sc.pointsOfInterest && (has('focusMode', 'single-shot') || has('focusMode', 'continuous') || has('exposureMode', 'continuous'))
   };
@@ -1201,11 +1203,12 @@ function renderCamPanel(){
   if (camCtl.torch) {
     h += `<div class="cp-row"><span>Light</span><button class="toggle ${torchOn ? 'on' : ''}" id="cpTorch" aria-label="Flashlight"></button></div>`;
   }
+  h += `<button class="small pro" id="cpPro">★ Pro look</button>`;
   if (camCtl.poi) h += `<div class="cp-note">Tap the picture to focus and set brightness on that spot.</div>`;
   if (!camCtlCount()) {
     h += `<div class="cp-note">Safari on this phone doesn't let web apps change exposure or focus yet, so the camera handles them automatically. Good light facing you gives the best picture.</div>`;
   } else {
-    h += `<div class="cp-foot"><span class="cp-note" style="padding:0">Settings apply while recording too.</span><button class="small" id="cpReset">Reset</button></div>`;
+    h += `<div class="cp-foot"><span class="cp-note" style="padding:0">Set these before you start recording.</span><button class="small" id="cpReset">Reset</button></div>`;
   }
   p.innerHTML = h;
 }
@@ -1222,6 +1225,7 @@ $('camPanel').addEventListener('click', async e => {
     if (await applyCam({ torch: want })) torchOn = want; else toast('Could not switch the light on');
     renderCamPanel(); return;
   }
+  if (b.id === 'cpPro') { await proLook(); return; }
   if (b.id === 'cpReset') {
     if (camCtl.ev) setEV(0);
     if (camCtl.focusLock) await setFocusLock(false);
@@ -1230,6 +1234,34 @@ $('camPanel').addEventListener('click', async e => {
     renderCamPanel(); toast('Camera back to automatic');
   }
 });
+/* Pro look: the settings creators use for talking-head videos, applied as far as this phone allows.
+   30 fps, focus + brightness measured on your face, brightness −0.3, white balance held (~5000K),
+   thirds grid on so your eyes sit on the top line. 4K is left out on purpose: it freezes Safari's recorder. */
+async function proLook(){
+  if (isRecording()) { toast('Stop recording first'); return; }
+  const done = [];
+  if (S.fps !== '30') { S.fps = '30'; saveSettings(); await startCam(); done.push('30 fps'); } else done.push('30 fps');
+  if (!S.grid) { S.grid = true; saveSettings(); applySettings(); }
+  done.push('thirds grid');
+  if (camCtl && camCtl.poi) {
+    // Measure focus and brightness where your face sits: centre, about a third down.
+    const o = { pointsOfInterest: [{ x: 0.5, y: 0.36 }] };
+    if (camCtl.focusModes.includes('single-shot')) o.focusMode = 'single-shot';
+    if (camCtl.expModes.includes('continuous')) o.exposureMode = 'continuous';
+    await applyCam(o); await new Promise(r => setTimeout(r, 900));
+    done.push('focus on face');
+  }
+  if (camCtl && camCtl.ev) { setEV(-0.3); done.push('brightness −0.3'); }
+  if (camCtl && camCtl.focusLock) { await setFocusLock(true); done.push('focus locked'); }
+  if (camCtl && camCtl.wb) {
+    const ok = camCtl.temp
+      ? await applyCam({ whiteBalanceMode: 'manual', colorTemperature: Math.max(camCtl.temp.min, Math.min(camCtl.temp.max, 5000)) })
+      : await applyCam({ whiteBalanceMode: 'manual' });
+    if (ok) { wbLocked = true; done.push(camCtl.temp ? 'white balance 5000K' : 'white balance locked'); }
+  }
+  renderCamPanel();
+  toast('Pro look: ' + done.join(' · ') + '. Put your eyes on the top grid line.');
+}
 function onCamInterrupted(){
   if (recState === 'recording') { stopRecording(); toast('Camera was interrupted. Your take up to that point is kept.'); }
   stopCam();
@@ -1442,7 +1474,7 @@ function stopFrameMonitor(){
 function diagText(t){
   const d = t.diag || {}, ios = (navigator.userAgent.match(/OS (\d+)_(\d+)/) || []).slice(1).join('.') || '?';
   return [
-    `Cue v12 · iOS ${ios} · ${isIOS ? 'iPhone/iPad' : navigator.platform}`,
+    `Cue v13 · iOS ${ios} · ${isIOS ? 'iPhone/iPad' : navigator.platform}`,
     `Camera: ${d.camera || '?'} · ${d.size || '?'} · ${d.camFps || '?'} fps`,
     `Recorder: ${d.mime || t.type} · asked ${d.askedMbps === 'auto' ? 'auto' : (d.askedMbps ?? '?') + ' Mbps'} · got ${d.avgMbps ?? '?'} Mbps`,
     t.playCheck ? (t.playCheck.frozeAt != null ? `Playback check: FILE PICTURE STOPS at ${fmt(t.playCheck.frozeAt)} (sound continues)` : 'Playback check: picture plays to the end ✓')
