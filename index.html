@@ -1672,6 +1672,17 @@ window.addEventListener('pagehide', () => { if (recState === 'recording') stopRe
 
 /* ---------------- Boot ---------------- */
 renderList(); applySettings();
+// Scripts sent to the app: inbox.json is checked on each open; each one is added once, even if later deleted.
+fetch('./inbox.json', { cache: 'no-store' }).then(r => r.ok ? r.json() : []).then(list => {
+  const seen = store.get('cue.inbox', []); let added = 0;
+  for (const s of list) {
+    if (!s || !s.id || seen.includes(s.id)) continue;
+    seen.push(s.id);
+    if (!scripts.some(x => x.id === s.id)) { scripts.push({ id: s.id, updated: Date.now(), title: s.title || 'New script', body: s.body || '' }); added++; }
+  }
+  store.set('cue.inbox', seen);
+  if (added) { saveScripts(); renderList(); toast(added === 1 ? 'New script added' : added + ' new scripts added'); }
+}).catch(() => {});
 if ('serviceWorker' in navigator && location.protocol !== 'file:') navigator.serviceWorker.register('sw.js').catch(() => {});
 })();
 </script>
